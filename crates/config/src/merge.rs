@@ -75,6 +75,7 @@ fn outbounds(items: &[Map]) -> Vec<ProfileOutbound> {
                 kind: text("type"),
                 dialer_proxy: item
                     .get("dialer-proxy")
+                    .or_else(|| item.get("dialer_proxy"))
                     .and_then(Value::as_str)
                     .filter(|via| !via.is_empty())
                     .map(str::to_owned),
@@ -171,6 +172,7 @@ fn merge_proxies(profile: &mut Map, overlay: &mut Vec<Value>) {
             *duplicate = None;
         }
         if let Some(via) = patches.remove(name) {
+            proxy.shift_remove("dialer_proxy");
             if via.is_null() || via == "" {
                 proxy.shift_remove("dialer-proxy");
             } else {
@@ -540,5 +542,22 @@ sub-rules: {z: ["MATCH,Auto"], a: ["MATCH,SG"]}
         let reparsed = parse_raw_str(&emitted).unwrap();
         assert_eq!(reparsed.extra["foo"], json!("bar\x7fbaz"));
         assert_eq!(reparsed.extra[&long_key], json!("ok"));
+    }
+
+    #[test]
+    fn dialer_proxy_underscore_alias_is_read_and_replaced_or_cleared() {
+        let profile = b"proxies:\n  - name: a\n    type: socks5\n    server: 1.1.1.1\n    port: 1080\n    dialer_proxy: old\n  - name: b\n    type: socks5\n    server: 2.2.2.2\n    port: 1080\n    dialer_proxy: old\n";
+        let out = profile_outbounds(profile, None).unwrap();
+        assert_eq!(out.proxies[0].dialer_proxy.as_deref(), Some("old"));
+
+        let overlay =
+            r#"{"proxies":[{"name":"a","dialer-proxy":"next"},{"name":"b","dialer-proxy":null}]}"#;
+        let doc = merged(profile, overlay).unwrap();
+        let a = &doc.proxies[0];
+        let b = &doc.proxies[1];
+        assert_eq!(a.get("dialer-proxy"), Some(&json!("next")));
+        assert!(a.get("dialer_proxy").is_none());
+        assert!(b.get("dialer-proxy").is_none());
+        assert!(b.get("dialer_proxy").is_none());
     }
 }

@@ -232,7 +232,7 @@ func (d *derpDialer) dial(ctx context.Context, network, address string) (net.Con
 		}
 		conn, err := d.direct(try, network, address)
 		if err == nil {
-			c := &derpDirectConn{Conn: conn, route: r, opened: time.Now()}
+			c := &derpDirectConn{Conn: conn, ctx: d.ctx, route: r, opened: time.Now()}
 			c.timer = time.AfterFunc(derpHealthyAfter, func() {
 				if c.read.Load() && !c.failed.Load() && !c.closed.Load() {
 					r.healthy()
@@ -266,6 +266,7 @@ const derpHealthyAfter = 10 * time.Second
 
 type derpDirectConn struct {
 	net.Conn
+	ctx                         context.Context
 	route                       *derpRoute
 	opened                      time.Time
 	timer                       *time.Timer
@@ -300,10 +301,11 @@ func (c *derpDirectConn) Close() error {
 	}
 	c.timer.Stop()
 	if c.wrote.Load() {
-		early := time.Since(c.opened) < derpHealthyAfter
-		if !c.read.Load() || (c.failed.Load() && early) {
-			c.route.failed()
-		} else if !early {
+		if time.Since(c.opened) < derpHealthyAfter {
+			if c.ctx.Err() == nil {
+				c.route.failed()
+			}
+		} else {
 			c.route.healthy()
 		}
 	}

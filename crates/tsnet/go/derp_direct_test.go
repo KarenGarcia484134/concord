@@ -140,6 +140,20 @@ func TestDERPHandshakeAndEarlyDrop(t *testing.T) {
 	})
 }
 
+func TestDERPEarlyCloseAfterReadBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := testDERP(t)
+		c := dialDERP(t, d, "tcp4", derpTestAddr, true)
+		c.Write([]byte("clienthello"))
+		buf := make([]byte, 1)
+		if _, err := c.Read(buf); err != nil {
+			t.Fatalf("read alert bytes: %v", err)
+		}
+		c.Close()
+		dialDERP(t, d, "tcp4", derpTestAddr, false).Close()
+	})
+}
+
 func TestDERPLinkChangeDiscardsOldFailures(t *testing.T) {
 	d := testDERP(t)
 	old := dialDERP(t, d, "tcp4", derpTestAddr, true)
