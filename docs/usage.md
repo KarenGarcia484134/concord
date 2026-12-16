@@ -178,6 +178,10 @@ This one gives a source that has no DNS a default one and leaves a source that h
 
 `if` takes `is` or `is-not`, and nothing more: no and, no or.
 
+At `/proxies`, `merge` also takes a list of named edits. An item with only `name` and
+`dialer-proxy` sets that field on an existing proxy or removes it when the value is
+null or empty. An item with a `type` adds a proxy if the name is new.
+
 A patch that sends traffic to an outbound the source may not have names candidates instead, and the first the
 profile defines is taken:
 

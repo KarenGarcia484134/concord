@@ -495,6 +495,33 @@ fn match_is_the_sources_own_and_without_one_falls_to_direct() {
 }
 
 #[test]
+fn proxy_merges_edit_by_name_and_project_routing_metadata() {
+    let (doc, _) = patched(
+        "defaults: &s {type: socks5, port: 1081, dialer-proxy: SG}\n\
+         proxies: [{name: HK, type: socks5, port: 1080}, {<<: *s, name: JP}]\n\
+         sub-rules: {z: ['MATCH,HK'], a: ['MATCH,JP']}\n",
+        json!([{"op": "merge", "path": "/proxies", "value": [
+            {"name": "HK", "dialer-proxy": "JP"},
+            {"name": "JP", "dialer-proxy": null},
+            {"name": "JP", "type": "direct"},
+            {"name": "US", "type": "direct"},
+            {"name": "US", "type": "socks5"},
+        ]}]),
+    )
+    .unwrap();
+    let view = project(&doc, &[]);
+    let proxies = &root_of(&doc)["proxies"];
+    assert_eq!(proxies[0]["port"], 1080);
+    assert_eq!(proxies[1]["port"], 1081);
+    assert_eq!(view.proxies[0].dialer_proxy.as_deref(), Some("JP"));
+    assert_eq!(view.proxies[1].dialer_proxy, None);
+    assert_eq!(view.proxies[2].name, "US");
+    assert_eq!(view.proxies[2].kind, "direct");
+    assert_eq!(view.proxies.len(), 3);
+    assert_eq!(view.sub_rules, ["a", "z"]);
+}
+
+#[test]
 fn the_tailnet_is_an_outbound_only_while_the_profile_turns_it_on() {
     let rule = json!([{"op": "append", "path": "/rules", "value": [
         {"rule": "DOMAIN,a.com", "outbound": ["TAILSCALE"], "otherwise": "REJECT"},

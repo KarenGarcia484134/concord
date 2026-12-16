@@ -39,6 +39,7 @@ const SECTION_KEYS: [&str; 17] = [
 pub struct Projection {
     pub proxies: Vec<ProfileOutbound>,
     pub proxy_groups: Vec<ProfileOutbound>,
+    pub sub_rules: Vec<String>,
     pub rules: usize,
     pub match_rules: Vec<String>,
     pub sections: Vec<(String, Result<Value>)>,
@@ -61,6 +62,11 @@ fn outbounds(root: &Map, key: &str) -> Vec<ProfileOutbound> {
             ProfileOutbound {
                 name: text("name"),
                 kind: text("type"),
+                dialer_proxy: item
+                    .get("dialer-proxy")
+                    .and_then(Value::as_str)
+                    .filter(|via| !via.is_empty())
+                    .map(str::to_owned),
             }
         })
         .collect()
@@ -100,6 +106,13 @@ fn section(root: &Map, name: &str) -> Result<Value> {
 
 pub fn project(document: &ParsedDocument, sections: &[String]) -> Projection {
     let root = &document.root;
+    let mut sub_rules: Vec<_> = root
+        .get("sub-rules")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|rules| rules.keys().cloned())
+        .collect();
+    sub_rules.sort_unstable();
     let rules: Vec<&str> = match (&document.rules, root.get("rules")) {
         (Some(lines), _) => lines.iter().collect(),
         (None, Some(Value::Array(items))) => items.iter().filter_map(Value::as_str).collect(),
@@ -108,6 +121,7 @@ pub fn project(document: &ParsedDocument, sections: &[String]) -> Projection {
     Projection {
         proxies: outbounds(root, "proxies"),
         proxy_groups: outbounds(root, "proxy-groups"),
+        sub_rules,
         rules: rules.len(),
         match_rules: rules
             .iter()

@@ -18,6 +18,7 @@ pub struct ProfileBase {
 pub struct ProfileOutbound {
     pub name: String,
     pub kind: String,
+    pub dialer_proxy: Option<String>,
 }
 
 pub fn is_match_rule(rule: &str) -> bool {

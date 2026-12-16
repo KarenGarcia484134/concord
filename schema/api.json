@@ -3261,6 +3261,12 @@
             "$ref": "#/$defs/OutboundRef"
           }
         },
+        "subRules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "rules": {
           "type": "integer",
           "format": "uint64",
@@ -3312,6 +3318,12 @@
         },
         "type": {
           "type": "string"
+        },
+        "dialerProxy": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

@@ -30,8 +30,16 @@ pub fn profile_inspect(base: ProfileBase) -> ProfileInspect {
 }
 
 fn outbound_ref(outbound: ProfileOutbound) -> OutboundRef {
-    let ProfileOutbound { name, kind } = outbound;
-    OutboundRef { name, kind }
+    let ProfileOutbound {
+        name,
+        kind,
+        dialer_proxy,
+    } = outbound;
+    OutboundRef {
+        name,
+        kind,
+        dialer_proxy,
+    }
 }
 
 pub fn compose_report(report: EngineReport) -> ComposeReport {
@@ -84,6 +92,7 @@ pub fn profile_preview(preview: Preview) -> ProfilePreview {
     let Projection {
         proxies,
         proxy_groups,
+        sub_rules,
         rules,
         match_rules,
         sections,
@@ -109,6 +118,7 @@ pub fn profile_preview(preview: Preview) -> ProfilePreview {
     ProfilePreview {
         proxies: proxies.into_iter().map(outbound_ref).collect(),
         proxy_groups: proxy_groups.into_iter().map(outbound_ref).collect(),
+        sub_rules,
         rules: count(rules),
         match_rules,
         sections: sections.into_iter().map(section).collect(),

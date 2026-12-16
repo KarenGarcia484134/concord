@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use indexmap::IndexMap;
 use serde_json::Value;
 
 use super::outbound::{Marks, Site, fold_rules, match_target, resolve_outbounds, target_of};
@@ -106,6 +109,11 @@ fn apply_value(
             marks.written(&mut at, value, site(root, segments))?;
         }
         Edit::Merge(value) => {
+            if segments == ["proxies"]
+                && let Value::Array(items) = value
+            {
+                return merge_proxies(root, segments, items, marks);
+            }
             let Value::Object(patch) = value else {
                 return Err(ConfigError::new("merge takes a mapping"));
             };
@@ -159,6 +167,71 @@ fn apply_value(
         }
     }
     owner(root, segments, marks)
+}
+
+fn merge_proxies(
+    root: &mut Value,
+    segments: &[String],
+    items: &[Value],
+    marks: &mut Marks,
+) -> Result<()> {
+    let mut patches = HashMap::new();
+    let mut additions = IndexMap::new();
+    for item in items {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            additions.entry(name).or_insert(item);
+        } else if item.as_object().is_some_and(|map| map.len() == 2)
+            && let Some(via @ (Value::String(_) | Value::Null)) = item.get("dialer-proxy")
+        {
+            patches.insert(name, via);
+        }
+    }
+
+    let mut edits = Vec::new();
+    match get(root, segments) {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(proxies)) => {
+            for (index, proxy) in proxies.iter().enumerate() {
+                let Some(name) = proxy.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                additions.shift_remove(name);
+                if let Some(via) = patches.remove(name) {
+                    edits.push((index, via));
+                }
+            }
+        }
+        Some(_) => return Err(ConfigError::new("is not a list")),
+    }
+    for (index, via) in edits {
+        let path = [
+            "proxies".to_string(),
+            index.to_string(),
+            "dialer-proxy".to_string(),
+        ];
+        let edit = if via.is_null() || via == "" {
+            Edit::Delete
+        } else {
+            Edit::Replace(via.clone())
+        };
+        apply_value(root, &path, &edit, marks)?;
+    }
+    if !additions.is_empty() {
+        let edit = Edit::Append(additions.into_values().cloned().collect());
+        apply_value(root, segments, &edit, marks)?;
+    }
+    Ok(())
 }
 
 /// Reads again, as they now stand, each reference the entry at `segments` edited inside, and a
