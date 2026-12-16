@@ -83,6 +83,7 @@ pub(crate) enum MeshClaim {
 pub(crate) struct Decision {
     pub target: String,
     pub leaf: Arc<dyn Outbound>,
+    pub udp: bool,
     pub chain: Box<[Arc<str>]>,
     pub provider_chain: Box<[Arc<str>]>,
     pub exit_group: Option<Arc<str>>,
@@ -140,8 +141,9 @@ impl Decision {
                 chain,
                 provider_chain,
                 exit_group,
-                ..
+                udp,
             } => Ok(Decision {
+                udp,
                 target: target.to_string(),
                 smart: outbounds.has_smart(&chain),
                 leaf,
@@ -159,6 +161,7 @@ impl Decision {
                 Ok(Decision {
                     target: target.to_string(),
                     provider_chain: Box::new([provider]),
+                    udp: info.udp,
                     leaf,
                     chain,
                     exit_group: None,

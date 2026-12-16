@@ -19,7 +19,8 @@ use concord_common::intercept;
 pub use dns_upstream::DnsUpstreams;
 pub use runtime::Parts as RuntimeParts;
 pub use runtime::{
-    DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, RouteExplanation, Runtime, Tunnel, TunnelStatus,
+    DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, PacketDial, RouteExplanation, Runtime, Tunnel,
+    TunnelStatus,
 };
 pub use table::{ConnTable, Registration, Tracked};
 pub use udp::ConnectionMemory;

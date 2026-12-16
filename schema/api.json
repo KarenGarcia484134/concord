@@ -807,6 +807,17 @@
       }
     },
     {
+      "name": "probe.udp",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/UdpProbeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/UdpProbeResult"
+      }
+    },
+    {
       "name": "probe.outboundIp",
       "kind": "unary",
       "exec": "concurrent",
@@ -5701,6 +5712,66 @@
         "peer"
       ],
       "description": "How a ping reached its peer."
+    },
+    "UdpProbeParams": {
+      "type": "object",
+      "properties": {
+        "proxy": {
+          "type": "string"
+        },
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Milliseconds for the whole probe."
+        }
+      },
+      "required": [
+        "proxy"
+      ]
+    },
+    "UdpProbeResult": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "natType": {
+          "type": "string"
+        },
+        "mapping": {
+          "type": "string"
+        },
+        "filtering": {
+          "type": "string"
+        },
+        "delay": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "externalAddr": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "delay"
+      ]
     },
     "OutboundIpParams": {
       "type": "object",

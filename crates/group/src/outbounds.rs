@@ -296,7 +296,7 @@ impl Outbounds {
         self.walk_with(start, flow, host, touch, Chains::Build)
     }
 
-    pub(crate) fn udp_of(&self, node: &Node) -> bool {
+    pub fn udp_of(&self, node: &Node) -> bool {
         let flow = dummy_flow(Address::new("", 0), Network::Tcp);
         self.walk_nodes(node.clone(), &flow, None, Touch::No, |node| match node {
             Node::Leaf(leaf) => Break(leaf.info().udp),

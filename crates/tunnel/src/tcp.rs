@@ -26,7 +26,7 @@ use crate::dns_upstream::Upstream;
 use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::intercept::Offer;
 use crate::route::{Decision, route};
-use crate::runtime::{Inner, LiveOptions, Runtime};
+use crate::runtime::{Inner, LiveOptions, PacketDial, Runtime};
 use crate::smart::{self, SmartMeter, flow_end};
 use crate::table::{Registration, Tracked};
 use crate::target::{prepare, stream_target};
@@ -536,14 +536,63 @@ pub(crate) async fn associate_inner(
 ) -> io::Result<Arc<dyn PacketSession>> {
     let mut flow = own.flow(Network::Udp, runtime)?;
     let mut decision = route(&mut flow, runtime, &own.live, Touch::Yes).await?;
+    Ok(associate_routed(inner, runtime, own, flow, &mut decision, None).await?)
+}
+
+pub(crate) async fn dial_packet(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    own: Own<'_>,
+    resolved: Option<IpAddr>,
+) -> io::Result<Option<PacketDial>> {
+    let mut flow = own.flow(Network::Udp, runtime)?;
+    let mut decision = route(&mut flow, runtime, &own.live, Touch::Yes).await?;
+    if !decision.udp || !decision.leaf.info().udp {
+        return Ok(None);
+    }
+    let peer = match (own.target, resolved) {
+        (Address::Domain(_, port), Some(ip)) => {
+            Address::Socket(std::net::SocketAddr::new(ip, *port))
+        }
+        _ => decision.aim(&flow),
+    };
+    let session = associate_routed(inner, runtime, own, flow, &mut decision, Some(peer)).await?;
+    Ok(Some(PacketDial {
+        peer: session.aimed.0.clone(),
+        session,
+        multi_destination: decision.leaf.multi_destination_udp(),
+    }))
+}
+
+async fn associate_routed(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    own: Own<'_>,
+    flow: FlowState,
+    decision: &mut Decision,
+    probe_peer: Option<Address>,
+) -> io::Result<Arc<MeteredSession>> {
     let deadline = Instant::now() + DIAL_TIMEOUT;
     flow.timing.mark(ConnStep::DialStart);
-    let routed = decision.aim(&flow);
+    let probe = probe_peer.is_some();
+    let routed = probe_peer.unwrap_or_else(|| decision.aim(&flow));
     let attempt = async {
-        let prepared = prepare(runtime, &flow, &mut decision, routed).await?;
-        let cx = prepared.dial_cx(&flow, &decision, deadline)?;
+        let prepared = prepare(runtime, &flow, decision, routed).await?;
+        let cx = prepared.dial_cx(&flow, decision, deadline)?;
         let leaf = decision.leaf.as_ref();
-        let hint = prepared.udp_target(&decision);
+        let resolved;
+        let mut hint = prepared.udp_target(decision);
+        if probe
+            && let Address::Domain(host, port) = hint.addr
+            && let Some(lookup) = leaf.resolve_udp(&cx, host).await
+        {
+            let target = lookup?;
+            resolved = Address::Socket(std::net::SocketAddr::new(target.addr, *port));
+            hint = UdpTarget {
+                addr: &resolved,
+                exit: target.exit,
+            };
+        }
         let (session, UdpTarget { addr, exit }) = prepared.via.associate(leaf, &cx, hint).await?;
         let addr = addr.clone();
         Ok::<_, io::Error>((session, UdpTarget { addr, exit }))
@@ -554,12 +603,19 @@ pub(crate) async fn associate_inner(
     };
     flow.timing.mark(ConnStep::DialEnd);
     let destination = server_host(&decision.leaf.info().addr);
-    let record = new_record(&flow, &decision, destination, sent.addr.ip());
+    let record = new_record(&flow, decision, destination, sent.addr.ip());
     let registration = inner.table.register(record, 0);
     Ok(Arc::new(MeteredSession {
         inner: session,
         registration,
-        aimed: (own.target.clone(), sent),
+        aimed: (
+            if probe {
+                sent.addr.clone()
+            } else {
+                own.target.clone()
+            },
+            sent,
+        ),
     }))
 }
 

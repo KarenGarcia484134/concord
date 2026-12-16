@@ -6,6 +6,33 @@ use serde::{Deserialize, Serialize};
 use super::{Json, MitmIssue, MitmLineEntry};
 
 dto! {
+    pub struct UdpProbeParams {
+        pub proxy: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub servers: Vec<String>,
+        /// Milliseconds for the whole probe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timeout: Option<u64>,
+    }
+
+    #[derive(Default)]
+    pub struct UdpProbeResult {
+        pub status: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub nat_type: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub mapping: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub filtering: String,
+        pub delay: i64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub external_addr: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub server: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub error: String,
+    }
+
     pub struct OutboundIpParams {
         pub proxy: String,
         pub urls: Vec<String>,

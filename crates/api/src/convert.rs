@@ -63,7 +63,7 @@ pub use self::capture::{
 pub use self::mesh::{mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
-pub use self::probe::{outbound_ip, service_item};
+pub use self::probe::{outbound_ip, service_item, udp_probe};
 pub use self::profile::{profile_inspect, profile_outbounds};
 
 pub fn unix_millis(at: SystemTime) -> i64 {

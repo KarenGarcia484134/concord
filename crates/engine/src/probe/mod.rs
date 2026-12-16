@@ -8,6 +8,7 @@ mod services;
 mod testing;
 #[cfg(test)]
 mod tests;
+mod udp;
 
 use std::collections::HashMap;
 use std::io;
@@ -23,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use outbound_ip::OutboundIpResult;
 pub use services::ServiceItem;
+pub use udp::UdpProbeResult;
 
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_CONCURRENCY: usize = 10;
@@ -40,6 +42,22 @@ pub struct Dialed {
 pub trait ProbeEnv: Send + Sync {
     /// `None` routes by the rules as an inbound connection would; `Some` pins the outbound.
     async fn dial(&self, target: &Address, proxy: Option<&str>) -> io::Result<Dialed>;
+
+    fn supports_udp(&self, proxy: &str) -> bool;
+
+    async fn packet_ips(
+        &self,
+        target: &Address,
+        proxy: &str,
+    ) -> io::Result<(concord_common::IpVersion, concord_common::LookupIps)>;
+
+    /// None when the selected route disables UDP.
+    async fn dial_packet(
+        &self,
+        target: &Address,
+        proxy: &str,
+        resolved: Option<std::net::IpAddr>,
+    ) -> io::Result<Option<concord_tunnel::PacketDial>>;
 
     fn knows(&self, proxy: &str) -> bool;
 

@@ -1,5 +1,18 @@
 use concord_engine::{OutboundIpResult, ServiceItem as EngineService};
-use concord_proto::types::{OutboundIp, ServiceItem};
+use concord_proto::types::{OutboundIp, ServiceItem, UdpProbeResult};
+
+pub fn udp_probe(result: concord_engine::probe::UdpProbeResult) -> UdpProbeResult {
+    UdpProbeResult {
+        status: result.status.into(),
+        nat_type: result.nat_type.into(),
+        mapping: result.mapping.into(),
+        filtering: result.filtering.into(),
+        delay: result.delay,
+        external_addr: result.external_addr,
+        server: result.server,
+        error: result.error,
+    }
+}
 
 pub fn outbound_ip(result: OutboundIpResult) -> OutboundIp {
     let OutboundIpResult {

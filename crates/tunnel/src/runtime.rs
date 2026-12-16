@@ -16,7 +16,7 @@ use concord_common::{
     UdpPayload, UdpReply,
 };
 use concord_dns::Resolver;
-use concord_group::{Outbounds, Touch};
+use concord_group::{Outbounds, Resolved, Touch};
 use concord_net::LoopbackGuard;
 use concord_platform::Platform;
 use concord_rules::RouteProgram;
@@ -288,6 +288,12 @@ impl Inner {
     }
 }
 
+pub struct PacketDial {
+    pub session: Arc<dyn PacketSession>,
+    pub peer: Address,
+    pub multi_destination: bool,
+}
+
 #[derive(Clone)]
 pub struct Tunnel {
     inner: Arc<Inner>,
@@ -415,6 +421,48 @@ impl Tunnel {
     ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
         let runtime = self.inner.own_runtime()?;
         tcp::dial_inner(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
+    }
+
+    pub async fn packet_ips(
+        &self,
+        target: &Address,
+        proxy: &str,
+    ) -> io::Result<(IpVersion, LookupIps)> {
+        let runtime = self.inner.own_runtime()?;
+        let flow = Self::own(&runtime, target, Some(proxy))
+            .flow(concord_common::Network::Udp, &runtime)?;
+        let host = target.domain().ok_or(io::ErrorKind::InvalidInput)?;
+        let Resolved::Route {
+            leaf, udp: true, ..
+        } = runtime.outbounds.preview(proxy, &flow.meta, Some(host))
+        else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let version = leaf.info().ip_version;
+        let initiator = if leaf.dials_here(concord_common::Network::Udp) {
+            Initiator::Direct
+        } else {
+            Initiator::Other
+        };
+        let ips = runtime.dns_lookup(&flow, host, version, initiator).await?;
+        Ok((version, ips))
+    }
+
+    /// A probe needs the capabilities of the very route that opens the session.
+    pub async fn dial_packet(
+        &self,
+        target: &Address,
+        proxy: &str,
+        resolved: Option<std::net::IpAddr>,
+    ) -> io::Result<Option<PacketDial>> {
+        let runtime = self.inner.own_runtime()?;
+        tcp::dial_packet(
+            &self.inner,
+            &runtime,
+            Self::own(&runtime, target, Some(proxy)),
+            resolved,
+        )
+        .await
     }
 
     pub async fn associate_inner(
