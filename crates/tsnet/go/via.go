@@ -17,7 +17,7 @@ import (
 	"unsafe"
 )
 
-// via carries the node's own connections through Concord: control, DERP and WireGuard's UDP
+// via carries the node's own connections through Concord: control, DERP fallback and UDP
 // when the node has a dialer-proxy, as mihomo hands tsnet's SystemDialer and
 // SystemPacketListener to a dialer that honours it, and always those to tailnet addresses,
 // which the library has no network stack for.

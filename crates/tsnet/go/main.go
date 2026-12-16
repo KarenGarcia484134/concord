@@ -59,6 +59,7 @@ type node struct {
 	server *tsnet.Server
 	tun    *packetTun
 	via    *via
+	derp   *derpDialer
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -402,6 +403,9 @@ func (n *node) run() {
 	}
 	err := n.server.Start()
 	if err == nil {
+		if n.derp != nil {
+			n.watchDERP()
+		}
 		if manager, ok := n.server.Sys().DNSManager.GetOK(); ok {
 			n.attachDNSConfigHook(manager)
 		}
@@ -538,7 +542,8 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	n.via = newVia(cb, g)
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
-		dial, listenPacket = n.via.dial, n.via.listenPacket
+		n.derp = newDERPDialer(n, roots)
+		dial, listenPacket = n.derp.dial, n.via.listenPacket
 	}
 	n.logins = n.newLogins()
 	n.server = &tsnet.Server{
@@ -731,6 +736,9 @@ func cts_link_changed(h C.int64_t) {
 	defer n.linkMu.Unlock()
 	if n.stopping {
 		return
+	}
+	if n.derp != nil {
+		n.derp.linkChanged()
 	}
 	if !n.startReady {
 		n.pendingLinkChange = true
