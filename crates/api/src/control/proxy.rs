@@ -181,6 +181,17 @@ impl Control {
         )
     }
 
+    pub(super) async fn probe_udp(
+        &self,
+        params: UdpProbeParams,
+    ) -> Result<UdpProbeResult, ApiError> {
+        let result = self
+            .engine
+            .probe_udp(params.proxy, params.servers, params.timeout)
+            .await;
+        Ok(convert::udp_probe(result))
+    }
+
     pub(super) async fn probe_outbound_ip(
         &self,
         params: OutboundIpParams,

@@ -268,6 +268,66 @@ async fn own_udp(dst: Address, restrict: bool, retry: bool) {
 }
 
 #[tokio::test]
+async fn packet_probe_does_not_dial_a_udp_disabled_group() {
+    let (tunnel, inner) = inner();
+    let node = GateOutbound::direct(true);
+    let _runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        node.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(
+            "proxy-groups: [{name: muted, type: select, disable-udp: true, proxies: [DIRECT]}]",
+        ),
+    );
+    let dst = Address::new("192.0.2.1", 3478);
+    assert!(
+        tunnel
+            .dial_packet(&dst, "muted", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(node.dials.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn packet_probe_hashes_the_name_not_the_resolved_peer() {
+    let (tunnel, inner) = inner();
+    let node = GateOutbound::direct(true);
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        node.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(
+            "proxies: [{name: other, type: socks5, server: 127.0.0.1, port: 1}]\nproxy-groups: [{name: lb, type: load-balance, strategy: consistent-hashing, proxies: [DIRECT, other]}]",
+        ),
+    );
+    let direct = |dst: &Address| {
+        let flow = crate::tcp::inner_flow(dst, concord_common::Network::Udp, Some("lb"));
+        matches!(runtime.outbounds.preview("lb", &flow.meta, dst.domain()),
+            concord_group::Resolved::Route { leaf, .. } if leaf.info().name.as_ref() == "DIRECT")
+    };
+    let name = (1..100)
+        .map(|i| Address::new(&format!("stun{i}.test"), 3478))
+        .find(direct)
+        .unwrap();
+    let peer = (1..100)
+        .map(|i| Address::new(&format!("192.0.2.{i}"), 3478))
+        .find(|dst| !direct(dst))
+        .unwrap();
+    let opened = tunnel
+        .dial_packet(&name, "lb", peer.ip())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.peer, peer);
+    assert_eq!(node.dials.load(Ordering::Relaxed), 1);
+    opened.session.close();
+}
+
+#[tokio::test]
 async fn own_udp_socket_keeps_its_admission_after_association() {
     let dst = Address::Socket(SocketAddr::new(held_ip(), 53));
     own_udp(dst.clone(), false, false).await;
@@ -1196,6 +1256,7 @@ fn direct_decision(leaf: Arc<dyn Outbound>) -> Decision {
         target: "DIRECT".to_string(),
         direct: leaf.info().kind.is_direct(),
         carried: Default::default(),
+        udp: leaf.info().udp,
         leaf,
         chain: Box::new([Arc::from("DIRECT")]),
         provider_chain: Box::new([Arc::from("")]),

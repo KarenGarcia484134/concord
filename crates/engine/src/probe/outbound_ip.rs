@@ -265,7 +265,7 @@ pub(super) fn mentions_ip(body: &str) -> bool {
 
 /// Global unicast the way Go defines it, minus private, ULA and the RFC 6598
 /// space for carrier-grade NAT.
-fn is_public(addr: IpAddr) -> bool {
+pub(super) fn is_public(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => {
             !(v4.is_unspecified()

@@ -26,6 +26,8 @@ pub struct FakeEnv {
     /// The chains a dial to a target reports, where the proxy alone does not decide them.
     pub routes: Mutex<HashMap<String, Vec<String>>>,
     pub refuse: AtomicBool,
+    pub packet: Mutex<Option<(Arc<dyn concord_common::PacketSession>, bool)>>,
+    pub packet_ips: Mutex<concord_common::LookupIps>,
 }
 
 impl FakeEnv {
@@ -39,6 +41,8 @@ impl FakeEnv {
             hosts: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             refuse: AtomicBool::new(false),
+            packet: Mutex::default(),
+            packet_ips: Mutex::default(),
         })
     }
 
@@ -83,6 +87,46 @@ impl ProbeEnv for FakeEnv {
 
     async fn route(&self, _target: &Address, _proxy: Option<&str>) -> Option<String> {
         Some("route".to_string())
+    }
+
+    fn supports_udp(&self, _: &str) -> bool {
+        lock(&self.packet).is_some()
+    }
+
+    async fn packet_ips(
+        &self,
+        _: &Address,
+        _: &str,
+    ) -> io::Result<(concord_common::IpVersion, concord_common::LookupIps)> {
+        Ok((
+            concord_common::IpVersion::Dual,
+            lock(&self.packet_ips).clone(),
+        ))
+    }
+
+    async fn dial_packet(
+        &self,
+        target: &Address,
+        proxy: &str,
+        resolved: Option<std::net::IpAddr>,
+    ) -> io::Result<Option<concord_tunnel::PacketDial>> {
+        let target = resolved.map_or_else(
+            || target.clone(),
+            |ip| Address::Socket(SocketAddr::new(ip, target.port())),
+        );
+        lock(&self.dials).push((target.to_string(), Some(proxy.into())));
+        let peer = lock(&self.hosts)
+            .get(&target.to_string())
+            .copied()
+            .map(Address::Socket)
+            .unwrap_or_else(|| target.clone());
+        Ok(lock(&self.packet)
+            .clone()
+            .map(|(session, multi_destination)| concord_tunnel::PacketDial {
+                session,
+                multi_destination,
+                peer,
+            }))
     }
 
     fn knows(&self, proxy: &str) -> bool {

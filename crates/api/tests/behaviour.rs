@@ -243,6 +243,40 @@ async fn config_general_is_not_fell_back_before_first_apply_or_after_valid_apply
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_udp_reaches_a_loopback_binding_server_through_the_selected_group() {
+    let rig = Rig::new().await;
+    rig.write_config(
+        "hosts: {probe.test: 127.0.0.1}\nproxy-groups:\n  - {name: G, type: select, proxies: [DIRECT]}\nrules: ['MATCH,REJECT']\n",
+    );
+    rig.apply().await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("probe.test:{}", socket.local_addr().unwrap().port());
+    let probe = rig.control.probe_udp(UdpProbeParams {
+        proxy: "G".into(),
+        servers: vec![server.clone()],
+        timeout: Some(3000),
+    });
+    let responder = async {
+        let mut request = [0; 64];
+        let (n, from) = socket.recv_from(&mut request).await.unwrap();
+        assert_eq!(n, 20);
+        assert_eq!(&request[..8], &[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+        let mut reply = request[..n].to_vec();
+        reply[0] = 1;
+        reply[3] = 12;
+        reply.extend([0, 1, 0, 8, 0, 1, 0x10, 0, 192, 0, 2, 7]);
+        socket.send_to(&reply, from).await.unwrap();
+    };
+    let response = timeout(PATIENCE, async { tokio::join!(probe, responder) }).await;
+    rig.finish().await;
+    let result = response.unwrap().0.unwrap();
+    assert_eq!(result.status, "supported");
+    assert_eq!(result.server, server);
+    assert_eq!(result.external_addr, "192.0.2.7:4096");
+    assert_eq!(result.nat_type, "unknown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_that_need_an_earlier_step_answer_conflict_with_the_state_they_need() {
     let (control, engine, _bus) = parts();
 

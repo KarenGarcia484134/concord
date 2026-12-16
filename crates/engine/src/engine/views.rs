@@ -10,7 +10,7 @@ use super::{Applied, Engine};
 use crate::apply;
 use crate::faults::ServiceFault;
 use crate::lan;
-use crate::probe::{OutboundIpResult, ServiceItem};
+use crate::probe::{OutboundIpResult, ServiceItem, UdpProbeResult};
 use crate::views::{
     Capabilities, Features, GeneralView, MemoryDetail, MemoryStats, RuleView, TunView, WarningView,
 };
@@ -228,6 +228,15 @@ impl Engine {
 
     pub fn tun_fault(&self) -> Option<ServiceFault> {
         self.faults.tun()
+    }
+
+    pub async fn probe_udp(
+        &self,
+        proxy: String,
+        servers: Vec<String>,
+        timeout: Option<u64>,
+    ) -> UdpProbeResult {
+        self.prober.udp(&proxy, &servers, timeout).await
     }
 
     pub async fn probe_outbound_ip(

@@ -86,6 +86,7 @@ pub(crate) struct Decision {
     pub direct: bool,
     /// `direct` of the node the leaf handed the attempt to, once one was dialed.
     pub carried: OnceLock<bool>,
+    pub udp: bool,
     pub chain: Box<[Arc<str>]>,
     pub provider_chain: Box<[Arc<str>]>,
     pub exit_group: Option<Arc<str>>,
@@ -148,8 +149,9 @@ impl Decision {
                 chain,
                 provider_chain,
                 exit_group,
-                ..
+                udp,
             } => Ok(Decision {
+                udp,
                 target: target.to_string(),
                 smart: outbounds.has_smart(&chain),
                 rematched: false,
@@ -172,6 +174,7 @@ impl Decision {
                     provider_chain: Box::new([provider]),
                     direct: outbounds.counts_direct(leaf.as_ref()),
                     carried: OnceLock::new(),
+                    udp: info.udp,
                     leaf,
                     chain,
                     exit_group: None,

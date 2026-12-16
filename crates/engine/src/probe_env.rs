@@ -33,6 +33,32 @@ impl ProbeEnv for TunnelProbes {
         self.tunnel.probe_route(target, proxy).await
     }
 
+    fn supports_udp(&self, proxy: &str) -> bool {
+        self.tunnel.runtime().is_some_and(|runtime| {
+            runtime
+                .outbounds
+                .node(proxy)
+                .is_some_and(|node| runtime.outbounds.udp_of(&node))
+        })
+    }
+
+    async fn packet_ips(
+        &self,
+        target: &Address,
+        proxy: &str,
+    ) -> io::Result<(concord_common::IpVersion, concord_common::LookupIps)> {
+        self.tunnel.packet_ips(target, proxy).await
+    }
+
+    async fn dial_packet(
+        &self,
+        target: &Address,
+        proxy: &str,
+        resolved: Option<std::net::IpAddr>,
+    ) -> io::Result<Option<concord_tunnel::PacketDial>> {
+        self.tunnel.dial_packet(target, proxy, resolved).await
+    }
+
     fn knows(&self, proxy: &str) -> bool {
         self.tunnel
             .runtime()

@@ -118,6 +118,22 @@ impl ControlService for Mock {
         }
     }
 
+    async fn probe_udp(&self, params: UdpProbeParams) -> Result<UdpProbeResult, ApiError> {
+        assert_eq!(params.proxy, "group");
+        assert!(params.servers.is_empty());
+        assert_eq!(params.timeout, None);
+        Ok(UdpProbeResult {
+            status: "supported".into(),
+            nat_type: "full-cone".into(),
+            mapping: "endpoint-independent".into(),
+            filtering: "endpoint-independent".into(),
+            delay: 7,
+            external_addr: "192.0.2.8:51234".into(),
+            server: "stun.test:3478".into(),
+            ..Default::default()
+        })
+    }
+
     async fn core_stats(&self, _params: CoreStatsParams) -> Result<CoreStats, ApiError> {
         Ok(CoreStats {
             rss: 42,
@@ -460,6 +476,24 @@ async fn capabilities_gate_the_methods_they_name() {
         unasked["error"]["data"]["method"], "debug.crash",
         "{unasked}"
     );
+}
+
+#[tokio::test]
+async fn probe_udp_dispatches_with_defaults_and_camel_case_results() {
+    let (mut client, _, _) = ready(Mock::default()).await;
+    let reply = client.call("probe.udp", json!({"proxy": "group"})).await;
+    assert_eq!(
+        reply["result"],
+        json!({
+            "status": "supported", "natType": "full-cone", "delay": 7,
+            "mapping": "endpoint-independent", "filtering": "endpoint-independent",
+            "externalAddr": "192.0.2.8:51234", "server": "stun.test:3478"
+        })
+    );
+    let bad = client
+        .call("probe.udp", json!({"proxy": "group", "timeout": -1}))
+        .await;
+    assert_eq!(bad["error"]["code"], -32602);
 }
 
 #[tokio::test]
