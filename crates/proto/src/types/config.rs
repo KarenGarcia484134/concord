@@ -294,11 +294,15 @@ dto! {
         pub name: String,
         #[serde(rename = "type")]
         pub kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dialer_proxy: Option<String>,
     }
 
     pub struct ProfileOutbounds {
         pub proxies: Vec<OutboundRef>,
         pub proxy_groups: Vec<OutboundRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub sub_rules: Vec<String>,
     }
 
     pub struct ProfileBuildParams {

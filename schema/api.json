@@ -2910,6 +2910,12 @@
           "items": {
             "$ref": "#/$defs/OutboundRef"
           }
+        },
+        "subRules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -2925,6 +2931,12 @@
         },
         "type": {
           "type": "string"
+        },
+        "dialerProxy": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

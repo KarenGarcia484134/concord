@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use indexmap::IndexMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -23,12 +26,14 @@ pub struct ProfileBase {
 pub struct ProfileOutbound {
     pub name: String,
     pub kind: String,
+    pub dialer_proxy: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileOutbounds {
     pub proxies: Vec<ProfileOutbound>,
     pub proxy_groups: Vec<ProfileOutbound>,
+    pub sub_rules: Vec<String>,
 }
 
 pub fn is_match_rule(rule: &str) -> bool {
@@ -68,6 +73,11 @@ fn outbounds(items: &[Map]) -> Vec<ProfileOutbound> {
             ProfileOutbound {
                 name: text("name"),
                 kind: text("type"),
+                dialer_proxy: item
+                    .get("dialer-proxy")
+                    .and_then(Value::as_str)
+                    .filter(|via| !via.is_empty())
+                    .map(str::to_owned),
             }
         })
         .collect()
@@ -75,9 +85,12 @@ fn outbounds(items: &[Map]) -> Vec<ProfileOutbound> {
 
 pub fn profile_outbounds(bytes: &[u8], age_secret_key: Option<&str>) -> Result<ProfileOutbounds> {
     let raw = parse_raw_with_key(bytes, age_secret_key)?;
+    let mut sub_rules: Vec<_> = raw.sub_rules.into_keys().collect();
+    sub_rules.sort_unstable();
     Ok(ProfileOutbounds {
         proxies: outbounds(&raw.proxies),
         proxy_groups: outbounds(&raw.proxy_groups),
+        sub_rules,
     })
 }
 
@@ -119,8 +132,56 @@ fn value_after(added: Option<Value>, profile: Value) -> Result<Value> {
     }
 }
 
-/// The overlay over the profile, without the text round trip: the profile's heavy
-/// sections replace the overlay's, and rules the overlay adds go first.
+fn merge_proxies(profile: &mut Map, overlay: &mut Vec<Value>) {
+    let mut patches = HashMap::new();
+    let mut additions = IndexMap::new();
+    for item in overlay.drain(..) {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            additions.entry(name.to_owned()).or_insert(Some(item));
+        } else if item.as_object().is_some_and(|map| map.len() == 2)
+            && let Some(via @ (Value::String(_) | Value::Null)) = item.get("dialer-proxy")
+        {
+            patches.insert(name.to_owned(), via.clone());
+        }
+    }
+
+    let base = profile.entry("proxies").or_insert(Value::Null);
+    if base.is_null() {
+        *base = Value::Array(Vec::new());
+    }
+    let Some(proxies) = base.as_array_mut() else {
+        return;
+    };
+    for proxy in proxies.iter_mut().filter_map(Value::as_object_mut) {
+        let Some(name) = proxy.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(duplicate) = additions.get_mut(name) {
+            *duplicate = None;
+        }
+        if let Some(via) = patches.remove(name) {
+            if via.is_null() || via == "" {
+                proxy.shift_remove("dialer-proxy");
+            } else {
+                proxy.insert("dialer-proxy".into(), via);
+            }
+        }
+    }
+    proxies.extend(additions.into_values().flatten());
+}
+
+/// Keep the profile's heavy sections, apply proxy edits, and put overlay rules first.
 pub fn merge_document(
     profile: &[u8],
     overlay: &str,
@@ -129,6 +190,11 @@ pub fn merge_document(
     let mut merged = parse_encrypted_document(profile, age_secret_key)?;
     let overlay = yaml::parse_document(overlay.strip_prefix('\u{feff}').unwrap_or(overlay))?;
     let mut root = overlay.root;
+    if let Some(Value::Array(items)) = root.get_mut("proxies")
+        && !items.is_empty()
+    {
+        merge_proxies(&mut merged.root, items);
+    }
     for key in PROFILE_SECTIONS {
         if let Some(value) = merged.root.remove(key) {
             root.insert(key.to_string(), value);
@@ -247,7 +313,7 @@ rules:
     }
 
     #[test]
-    fn outbounds_list_names_and_types_only() {
+    fn outbounds_list_names_types_and_routing_metadata() {
         let outbounds = profile_outbounds(BASE.as_bytes(), None).unwrap();
         let names: Vec<(&str, &str)> = outbounds
             .proxies
@@ -256,6 +322,72 @@ rules:
             .collect();
         assert_eq!(names, [("a", "socks5"), ("b", "vless")]);
         assert_eq!(outbounds.proxy_groups[0].kind, "select");
+        assert_eq!(outbounds.proxies[0].dialer_proxy, None);
+        assert_eq!(outbounds.sub_rules, ["sub"]);
+    }
+
+    #[test]
+    fn proxy_edits_keep_original_fields_and_append_new_nodes() {
+        let profile = br#"defaults: &defaults {type: socks5, port: 1081, dialer-proxy: SG}
+proxies:
+  - {name: HK, type: socks5, port: 1080}
+  - {<<: *defaults, name: JP}
+  - {name: SG, type: socks5, dialer-proxy: old}
+proxy-groups: [{name: Auto, type: select, proxies: [JP, SG]}]
+sub-rules: {z: ["MATCH,Auto"], a: ["MATCH,SG"]}
+"#;
+        let overlay = r#"proxies:
+  - {name: HK, dialer-proxy: Auto}
+  - {name: JP, dialer-proxy: null}
+  - {name: SG, dialer-proxy: ""}
+  - {name: Tailscale, type: tailscale, dialer-proxy: HK, udp: true}
+"#;
+        let built = merge_profile(profile, overlay, None).unwrap();
+        let raw = parse_raw_str(&built).unwrap();
+        assert_eq!(raw.proxies[0]["port"], 1080);
+        assert_eq!(raw.proxies[1]["port"], 1081);
+        assert!(!raw.proxies[1].contains_key("dialer-proxy"));
+        assert!(!raw.proxies[2].contains_key("dialer-proxy"));
+        assert_eq!(raw.proxies[3]["udp"], true);
+        let out = profile_outbounds(built.as_bytes(), None).unwrap();
+        let via: Vec<_> = out
+            .proxies
+            .iter()
+            .map(|p| (p.name.as_str(), p.dialer_proxy.as_deref()))
+            .collect();
+        assert_eq!(
+            via,
+            [
+                ("HK", Some("Auto")),
+                ("JP", None),
+                ("SG", None),
+                ("Tailscale", Some("HK"))
+            ]
+        );
+        assert_eq!(out.sub_rules, ["a", "z"]);
+        assert_eq!(out.proxy_groups[0].name, "Auto");
+    }
+
+    #[test]
+    fn only_named_dialer_patches_change_existing_proxies() {
+        let overlay = r#"{"proxies":[
+            {"name":"a","type":"direct","dialer-proxy":"ignored"},
+            {"name":"b","port":0,"dialer-proxy":"ignored"},
+            {"name":"missing","dialer-proxy":"no"},
+            {"name":"new","type":"direct"},
+            {"name":"new","type":"socks5"}
+        ]}"#;
+        let raw = merged(BASE.as_bytes(), overlay).unwrap();
+        assert_eq!(raw.proxies.len(), 3);
+        assert_eq!(raw.proxies[0]["type"], "socks5");
+        assert!(!raw.proxies[0].contains_key("dialer-proxy"));
+        assert_eq!(raw.proxies[1]["port"], 443);
+        assert!(!raw.proxies[1].contains_key("dialer-proxy"));
+        assert_eq!(raw.proxies[2]["type"], "direct");
+        let empty = merged(b"", overlay).unwrap();
+        assert_eq!(empty.proxies.len(), 2);
+        assert_eq!(empty.proxies[0]["name"], "a");
+        assert_eq!(empty.proxies[1]["name"], "new");
     }
 
     #[test]
