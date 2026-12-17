@@ -48,14 +48,14 @@ func interfaces() ([]netmon.Interface, error) {
 				Index: int(C.if_nametoindex(ifa.ifa_name)),
 				Name:  name,
 				Flags: linkFlags(uint32(ifa.ifa_flags)),
-			}})
+			}, AltAddrs: []net.Addr{}})
 		}
 		if ip := sockaddrIP(ifa.ifa_addr); ip != nil {
 			mask := net.IPMask(sockaddrIP(ifa.ifa_netmask))
 			out[at].AltAddrs = append(out[at].AltAddrs, &net.IPNet{IP: ip, Mask: mask})
 		}
 	}
-	return out, nil
+	return filterTUNInterfaces(out), nil
 }
 
 func linkFlags(raw uint32) net.Flags {

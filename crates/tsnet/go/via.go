@@ -17,10 +17,9 @@ import (
 	"unsafe"
 )
 
-// via carries the node's own connections through Concord: control, DERP fallback and UDP
-// when the node has a dialer-proxy, as mihomo hands tsnet's SystemDialer and
-// SystemPacketListener to a dialer that honours it, and always those to tailnet addresses,
-// which the library has no network stack for.
+// via carries control connections and DERP/UDP fallbacks through Concord when a
+// dialer-proxy is configured. Tailnet dials always go through Concord because the
+// library has no network stack for them.
 type via struct {
 	cb   *C.cts_callbacks
 	gate *gate

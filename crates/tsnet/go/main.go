@@ -29,6 +29,7 @@ import (
 	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/ipn/store/mem"
 	"github.com/metacubex/tailscale/net/dns"
+	"github.com/metacubex/tailscale/net/netx"
 	"github.com/metacubex/tailscale/tsnet"
 	"github.com/metacubex/tailscale/util/dnsname"
 	"golang.org/x/net/dns/dnsmessage"
@@ -47,8 +48,7 @@ type nodeConfig struct {
 	// ExtraRootCAs are DER certificates Concord trusts beyond the system's, as mihomo passes
 	// its custom certificates.
 	ExtraRootCAs [][]byte `json:"extra_root_cas"`
-	// Via sends the node's own traffic through Concord, which dials it through the node's
-	// dialer-proxy.
+	// Via uses the dialer-proxy for control traffic and as a fallback for DERP and UDP.
 	Via bool `json:"via"`
 }
 
@@ -174,6 +174,24 @@ func (n *node) control(datagram bool) func(network, address string, c syscall.Ra
 func (n *node) listenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	lc := net.ListenConfig{Control: n.control(true)}
 	return lc.ListenPacket(ctx, network, address)
+}
+
+// Keep STUN and peer traffic on the same protected socket whenever we can bind one.
+func listenPacketWithFallback(direct, proxy netx.ListenPacketFunc) netx.ListenPacketFunc {
+	return func(ctx context.Context, network, address string) (net.PacketConn, error) {
+		conn, directErr := direct(ctx, network, address)
+		if directErr == nil {
+			return conn, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := proxy(ctx, network, address)
+		if err != nil {
+			return nil, fmt.Errorf("listen packet: direct: %w; proxy: %w", directErr, err)
+		}
+		return conn, nil
+	}
 }
 
 func (n *node) prefs() *ipn.MaskedPrefs {
@@ -543,7 +561,8 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
 		n.derp = newDERPDialer(n, roots)
-		dial, listenPacket = n.derp.dial, n.via.listenPacket
+		dial = n.derp.dial
+		listenPacket = listenPacketWithFallback(n.listenPacket, n.via.listenPacket)
 	}
 	n.logins = n.newLogins()
 	n.server = &tsnet.Server{
