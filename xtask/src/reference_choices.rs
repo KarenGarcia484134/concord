@@ -33,6 +33,7 @@ const NAMES: &[&str] = &[
     "mieru",
     "shadowsocks-rust",
     "naiveproxy",
+    "tsubasa",
     "cronet-go",
     "Go",
     "Rust",

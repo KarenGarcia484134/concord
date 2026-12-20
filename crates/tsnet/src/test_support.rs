@@ -1,4 +1,5 @@
 use std::ffi::{c_char, c_void};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -176,6 +177,7 @@ pub fn install_stub_library(hooks: StubFfiHooks) -> Result<&'static Library, Loa
         "cts_link_changed" => Ok(stub_link as *const c_void),
         "cts_stop" => Ok(stub_stop as *const c_void),
         "cts_conn_ready" => Ok(record_ready as *const c_void),
+        name if name.starts_with("ctb_") => crate::tsubasa::stub_symbol(name),
         other => Err(LoadError::Symbol {
             name: LIBRARY_NAME.to_string(),
             symbol: other,
@@ -238,13 +240,26 @@ impl Library {
                     .chain(omit.split_whitespace())
                     .collect::<Vec<_>>()
                     .join(" ");
+                let modfile = out_dir.path().join("go.mod");
+                let prepare = || -> io::Result<()> {
+                    let source = std::fs::read_to_string(go_dir.join("go.mod"))?;
+                    let module: String = source.split_inclusive('\n')
+                        .filter(|line| !line.starts_with("toolchain ")).collect();
+                    std::fs::write(&modfile, module)?;
+                    std::fs::copy(go_dir.join("go.sum"), out_dir.path().join("go.sum"))?;
+                    Ok(())
+                };
+                prepare().map_err(|err| LoadError::Stage(format!("go module copy: {err}")))?;
                 let output = std::process::Command::new("go")
                     .current_dir(&go_dir)
                     .env("CGO_ENABLED", "1")
                     .env("GOTOOLCHAIN", "local")
+                    .env("GOWORK", "off")
                     .args([
                         "build",
                         "-buildmode=c-shared",
+                        "-modfile",
+                        modfile.to_str().ok_or_else(|| LoadError::Stage("non-UTF-8 module path".into()))?,
                         "-tags",
                         &tags,
                         "-o",
@@ -269,5 +284,71 @@ impl Library {
             })
             .as_ref()
             .copied()
+    }
+}
+
+pub struct TsubasaFixture {
+    pub server: std::net::SocketAddr,
+    pub targets: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    handle: i64,
+    stop: unsafe extern "C" fn(i64),
+}
+
+impl TsubasaFixture {
+    pub fn start(lib: &'static Library, quic: bool) -> io::Result<Self> {
+        Self::start_mode(lib, b"ctbt_server_start", i32::from(quic))
+    }
+
+    pub fn start_packet_server(lib: &'static Library, upstream_port: u16) -> io::Result<Self> {
+        Self::start_mode(lib, b"ctbt_packet_server", i32::from(upstream_port))
+    }
+
+    fn start_mode(lib: &'static Library, symbol: &[u8], arg: i32) -> io::Result<Self> {
+        type Start = unsafe extern "C" fn(i32, *mut c_char, *mut usize) -> i64;
+        type Stop = unsafe extern "C" fn(i64);
+        let dll = lib
+            ._lib
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing Go test library"))?;
+        // SAFETY: these exports have matching signatures in the ctstest library.
+        let (start, stop) = unsafe {
+            (
+                *dll.get::<Start>(symbol).map_err(io::Error::other)?,
+                *dll.get::<Stop>(b"ctbt_server_stop")
+                    .map_err(io::Error::other)?,
+            )
+        };
+        let mut out = [0u8; 512];
+        let mut len = out.len();
+        // SAFETY: out is writable up to the passed length, which Go replaces with bytes written.
+        let handle = unsafe { start(arg, out.as_mut_ptr().cast(), &raw mut len) };
+        let out = String::from_utf8_lossy(&out[..len]);
+        if handle <= 0 {
+            return Err(io::Error::other(out.into_owned()));
+        }
+        let mut addrs = out.split_whitespace().map(str::parse);
+        let server = addrs
+            .next()
+            .expect("relay address")
+            .expect("valid relay address");
+        let targets = addrs.next().zip(addrs.next()).map(|(tcp, udp)| {
+            (
+                tcp.expect("valid TCP target"),
+                udp.expect("valid UDP target"),
+            )
+        });
+        Ok(Self {
+            server,
+            targets,
+            handle,
+            stop,
+        })
+    }
+}
+
+impl Drop for TsubasaFixture {
+    fn drop(&mut self) {
+        // SAFETY: this fixture owns the handle and the Go library lives for the process.
+        unsafe { (self.stop)(self.handle) };
     }
 }

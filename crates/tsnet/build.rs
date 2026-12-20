@@ -149,6 +149,14 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
     let tags = fs::read_to_string(cargo.sources.join("omit-tags.txt"))?;
     let tags = tags.split_whitespace().collect::<Vec<_>>().join(" ");
     let staged = work.join(name);
+    let modfile = work.join("go.mod");
+    let module_text = fs::read_to_string(cargo.sources.join("go.mod"))?;
+    let normalized: String = module_text
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("toolchain "))
+        .collect();
+    fs::write(&modfile, normalized)?;
+    fs::copy(cargo.sources.join("go.sum"), work.join("go.sum"))?;
     run(
         "go build",
         build_plan::go_command(&go, &cargo.sources, &environment)
@@ -158,6 +166,8 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
                 "-trimpath",
                 "-buildvcs=false",
             ])
+            .arg("-modfile")
+            .arg(&modfile)
             .args(["-tags", &tags, "-ldflags", "-s -w -buildid=", "-o"])
             .arg(&staged)
             .arg("."),

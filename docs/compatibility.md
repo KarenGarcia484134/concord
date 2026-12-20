@@ -718,6 +718,16 @@ requests on a new connection before the tunnels) and its tunnel rotation are not
 the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
 HTTP/3 connections are closed with a CONNECTION_CLOSE.
 
+### Experimental tsubasa (`type: tsubasa`)
+
+The outbound uses tsubasa v1.0.0-rc.3 and accepts yamabiko's `tsubasa://` links. For a
+carried session, `server` and `port` identify the first relay, `via` supplies the
+chain's password, and `password` authenticates the end-to-end session. TCP and UDP
+use native relay capabilities when enabled and announced. The IPv4 packet
+fallback uses `tun-addr`, with `10.9.0.2/24` as the default. The outbound rejects
+`dialer-proxy`. Fake TCP modes return an unsupported error because this tsubasa
+release opens their raw sockets without a socket preparation callback.
+
 ## Self-Compiled `linux-musl` Builds
 
 Concord does not publish official `linux-musl` release binaries, and default builds keep the platform libc allocator.

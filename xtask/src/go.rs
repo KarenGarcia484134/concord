@@ -36,9 +36,23 @@ pub fn check() -> Result<(), String> {
         .map_err(|err| format!("{DIR}/omit-tags.txt: {err}"))?;
     let shipped = omit.split_whitespace().collect::<Vec<_>>().join(" ");
     let tested = format!("ctstest {shipped}");
-    run(&dir, &["vet", "-tags", &shipped, "."])?;
-    run(&dir, &["vet", "-tags", &tested, "."])?;
-    run(&dir, &["test", "-count=1", "-tags", &tested, "."])?;
+    let module = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let modfile = module.path().join("go.mod");
+    let source = std::fs::read_to_string(dir.join("go.mod")).map_err(|err| err.to_string())?;
+    let normalized: String = source
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("toolchain "))
+        .collect();
+    std::fs::write(&modfile, normalized).map_err(|err| err.to_string())?;
+    std::fs::copy(dir.join("go.sum"), module.path().join("go.sum"))
+        .map_err(|err| err.to_string())?;
+    let path = modfile.to_str().ok_or("go module path is not UTF-8")?;
+    run(&dir, &["vet", "-modfile", path, "-tags", &shipped, "."])?;
+    run(&dir, &["vet", "-modfile", path, "-tags", &tested, "."])?;
+    run(
+        &dir,
+        &["test", "-modfile", path, "-count=1", "-tags", &tested, "."],
+    )?;
     run_ffi_test(&root, FFI_EXIT_NODE_TEST)?;
     run_ffi_test(
         &root,
@@ -91,7 +105,10 @@ fn verify_ffi_test_output(test_name: &str, stdout: &str) -> Result<(), String> {
 /// release first.
 fn go(dir: &Path) -> Command {
     let mut command = Command::new("go");
-    command.current_dir(dir).env("GOTOOLCHAIN", "local");
+    command
+        .current_dir(dir)
+        .env("GOTOOLCHAIN", "local")
+        .env("GOWORK", "off");
     command
 }
 

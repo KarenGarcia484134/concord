@@ -13,7 +13,7 @@ fn minimal(kind: &str) -> Value {
             json!({"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "cipher": "auto", "alterId": 0})
         }
         "vless" => json!({"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}),
-        "trojan" | "anytls" => json!({"password": "p"}),
+        "trojan" | "anytls" | "tsubasa" => json!({"password": "p"}),
         "hysteria" => json!({"up": "10", "down": "10"}),
         "hysteria2" => json!({"password": "p"}),
         "tuic" => json!({"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "p"}),

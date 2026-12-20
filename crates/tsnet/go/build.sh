@@ -22,7 +22,11 @@ want=$(sed -n 's/^toolchain //p' go.mod)
 have=$(GOTOOLCHAIN=local "$go" env GOVERSION)
 [ "$have" = "$want" ] || { echo "build.sh: the Tailscale library is built with $want, not $have" >&2; exit 1; }
 tags=$(tr '\n' ' ' < omit-tags.txt)
-CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch GOTOOLCHAIN=local "$go" build -buildmode=c-shared -trimpath \
+moddir=$(mktemp -d "$out/module.XXXXXX")
+trap 'rm -rf "$moddir"' EXIT
+sed '/^toolchain /d' go.mod > "$moddir/go.mod"
+cp go.sum "$moddir/go.sum"
+GOWORK=off CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch GOTOOLCHAIN=local "$go" build -modfile "$moddir/go.mod" -buildmode=c-shared -trimpath \
   -buildvcs=false -tags "$tags" -ldflags "-s -w -buildid=" -o "$out/$name" .
 rm -f "$out/${name%.*}.h"
 echo "$out/$name"

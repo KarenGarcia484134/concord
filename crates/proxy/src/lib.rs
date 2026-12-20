@@ -37,6 +37,7 @@ mod ssr;
 pub mod stack;
 mod tlsmap;
 mod trojan;
+mod tsubasa;
 mod tuic;
 mod uot;
 mod util;

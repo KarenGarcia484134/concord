@@ -778,3 +778,25 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
     assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
     assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
 }
+
+#[test]
+fn tsubasa_links_round_trip_yamabiko_fields() {
+    let links = [
+        "tsubasa://a%3Ab%40c@[2001:db8::2]:8443?obfs=tls&transport=tcp&sni=example.com&fec=false&mtu=1300&streams-tcp=false#Tokyo%20TCP",
+        "tsubasa://a:b@example.com:443?look=quic&sni=example.com&via=chain%20password&paths=2&max-rate=30M&hop=5m&cc=true&window=auto&streams-udp=false&tun-addr=10.9.0.9/24#Tokyo",
+    ];
+    for link in links {
+        let decoded = super::decode_link(link);
+        let [node] = decoded.as_slice() else {
+            panic!("expected one decoded tsubasa node")
+        };
+        let password = if link.contains("%40") { "a:b@c" } else { "a:b" };
+        assert_eq!(node.get("password").and_then(Value::as_str), Some(password));
+        assert!(matches!(
+            crate::parse_proxy(node, &crate::Capabilities::full()),
+            Ok(crate::ProxyParse::Ok(_))
+        ));
+        let encoded = super::encode_link(node);
+        assert_eq!(super::decode_link(&encoded), decoded, "{encoded}");
+    }
+}
