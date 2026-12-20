@@ -116,6 +116,7 @@ fn decode_line(
             decode_hysteria2(scheme, line, names, out);
         }
         "tuic" => decode_tuic(scheme, line, names, out),
+        "tsubasa" => out.extend(decode_tsubasa(line, names)),
         "trojan" => decode_trojan(scheme, line, names, out),
         "vless" => decode_vless(scheme, line, names, out),
         "vmess" => decode_vmess(scheme, body, line, names, out),
@@ -129,6 +130,53 @@ fn decode_line(
         "mierus" => decode_mieru(line, names, out),
         _ => {}
     }
+}
+
+fn decode_tsubasa(line: &str, names: &mut HashMap<String, u32>) -> Option<Map> {
+    let link = Link::parse(line)?;
+    let port = link.port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    let mut password = link.user?;
+    if let Some(suffix) = link.password {
+        password.push(':');
+        password.push_str(&suffix);
+    }
+    if password.is_empty() {
+        return None;
+    }
+    let fallback = format!("{}:{port}", bracketed(&link.host));
+    let name = if link.fragment.is_empty() {
+        &fallback
+    } else {
+        &link.fragment
+    };
+    let mut map = into_map(json!({
+        "type": "tsubasa", "name": unique_name(names, name), "server": link.host,
+        "port": port, "password": password
+    }));
+    for (key, value) in link.query {
+        match key.as_str() {
+            "obfs" => {
+                let prefix = value.to_ascii_lowercase();
+                map.insert(
+                    "obfs".into(),
+                    json!(!matches!(prefix.as_str(), "" | "none")),
+                );
+                insert_text(&mut map, "obfs-prefix", &prefix);
+            }
+            "transport" | "look" => insert_text(&mut map, &key, &value.to_ascii_lowercase()),
+            "sni" | "via" | "max-rate" | "hop" | "window" | "tun-addr" => {
+                insert_text(&mut map, &key, &value);
+            }
+            "fec" | "cc" | "streams-tcp" | "streams-udp" => {
+                map.insert(key, json!(parse_go_bool(&value)?));
+            }
+            "paths" | "mtu" => {
+                map.insert(key, json!(value.parse::<u16>().ok()?));
+            }
+            _ => {}
+        }
+    }
+    Some(map)
 }
 
 fn decode_hysteria(scheme: &str, line: &str, names: &mut HashMap<String, u32>, out: &mut Vec<Map>) {

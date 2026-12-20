@@ -357,7 +357,10 @@ pub fn module(json: &str, directory: &Path) -> Result<Module, Refusal> {
         .map(|path| normalize(&directory.join(path)))
         .collect();
     Ok(Module {
-        toolchain: module["Toolchain"].as_str().map(str::to_string),
+        toolchain: module["Toolchain"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| module["Go"].as_str().map(|version| format!("go{version}"))),
         local_replacements,
     })
 }

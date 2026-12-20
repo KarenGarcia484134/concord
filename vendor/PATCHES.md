@@ -1237,3 +1237,8 @@ wired into `crates/tsnet/go/go.mod` via `replace` and audited by `xtask`'s `vend
   route it adds for such a host; `resolversFor` with `splitOnly` passes over that route, the default route and
   `cloudHostFallback`. UDP sockets to resolvers are opened with `Server.ListenPacketFunc` when it is set, as
   magicsock's are: that is where `crates/tsnet/go` protects a socket and binds it to the device's network.
+
+## tsubasa v1.300.7
+
+Go module \`github.com/AFK-in-RL/tsubasa@v1.300.7\` (\`f235b014\`), wired into \`crates/tsnet/go/go.mod\` via
+\`replace\` and audited against \`vendor/UPSTREAM.sha256\`. The module is pristine and includes its upstream tests.

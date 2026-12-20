@@ -13,6 +13,8 @@ mod masque;
 mod naive;
 mod transport;
 use self::transport::{shadow_tls_opts, smux_opts, transport};
+mod tsubasa;
+use self::tsubasa::parse_tsubasa;
 mod wireguard;
 use self::wireguard::parse_wireguard;
 
@@ -49,6 +51,7 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "mieru",
     "ssh",
     "shadowquic",
+    "tsubasa",
     "dns",
     "rematch",
     "gost-relay",
@@ -246,6 +249,7 @@ fn parse_typed(
         "mieru" => ProxyKind::Mieru(parse_mieru(f)?),
         "ssh" => ProxyKind::Ssh(parse_ssh(f)?),
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
+        "tsubasa" => ProxyKind::Tsubasa(Box::new(parse_tsubasa(f)?)),
         "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
         "easytier" => ProxyKind::EasyTier(Box::new(easytier::parse(f)?)),
         _ => return quarantine(format!("unknown proxy type '{type_name}'")),

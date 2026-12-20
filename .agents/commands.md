@@ -15,7 +15,7 @@ need (size, speed, a bench). A host takes a release build, Android's `libconcord
 ### The Tailscale Library
 
 `crates/tsnet/build.rs` builds `crates/tsnet/go` into its `OUT_DIR` whenever cargo runs it, for `check` and `clippy`
-too. It takes the Go release go.mod's `toolchain` line names (`GO`, else `go` on PATH) and a C compiler for cgo:
+too. It takes the Go release go.mod pins (`GO`, else `go` on PATH) and a C compiler for cgo:
 clang on macOS, MinGW on Windows (`gcc`, or `aarch64-w64-mingw32-clang` on Arm), `CC_<target>` (one program, by path
 or on PATH, with no arguments) or the host's `cc` elsewhere. On macOS the compiler is always `clang`, whatever
 `CC_<target>` says. A `CC_<target>` whose path is not UTF-8 is refused, since cgo's `CC` cannot carry it. Without them it warns and Concord builds without the

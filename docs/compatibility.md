@@ -881,6 +881,16 @@ requests on a new connection before the tunnels) and its tunnel rotation are not
 the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
 HTTP/3 connections are closed with a CONNECTION_CLOSE.
 
+### Experimental tsubasa (`type: tsubasa`)
+
+The outbound uses tsubasa v1.300.7 (`f235b014`) and accepts yamabiko's `tsubasa://` links. For a
+carried session, `server` and `port` identify the first relay, `via` supplies the
+chain's password, and `password` authenticates the end-to-end session. TCP and UDP
+use native relay capabilities when enabled and announced. The IPv4 packet
+fallback uses `tun-addr`, with `10.9.0.2/24` as the default. The outbound rejects
+`dialer-proxy` and Fake TCP modes. Fake TCP opens raw sockets without a socket
+preparation callback in this release.
+
 ## `linux-musl` Builds
 
 Official releases for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` enable jemalloc.

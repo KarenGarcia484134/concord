@@ -1,3 +1,5 @@
+pub use super::tsubasa::TsubasaOpts;
+
 use indexmap::IndexMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -676,6 +678,7 @@ pub enum ProxyKind {
     Mieru(MieruOpts),
     Ssh(SshOpts),
     ShadowQuic(Box<ShadowQuicOpts>),
+    Tsubasa(Box<TsubasaOpts>),
     Naive(Box<NaiveOpts>),
     EasyTier(Box<super::EasyTierOpts>),
 }
@@ -706,6 +709,7 @@ impl ProxyKind {
             ProxyKind::Mieru(_) => "mieru",
             ProxyKind::Ssh(_) => "ssh",
             ProxyKind::ShadowQuic(_) => "shadowquic",
+            ProxyKind::Tsubasa(_) => "tsubasa",
             ProxyKind::Naive(_) => "naive",
             ProxyKind::EasyTier(_) => "easytier",
         }
@@ -738,6 +742,7 @@ impl ProxyKind {
             ProxyKind::Mieru(o) => Some((&o.server, o.port)),
             ProxyKind::Ssh(o) => Some((&o.server, o.port)),
             ProxyKind::ShadowQuic(o) => Some((&o.server, o.port)),
+            ProxyKind::Tsubasa(o) => Some((&o.server, o.port)),
             ProxyKind::Naive(o) => Some((&o.server, o.port)),
         }
     }

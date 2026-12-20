@@ -16,9 +16,9 @@ command -v "$go" >/dev/null || { echo "build.sh: the Tailscale library needs a G
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
 cd "$(dirname "$0")"
-# The library's bytes, which a packaged Concord pins, depend on the compiler: go.mod's toolchain
-# line names the one release builds use.
+# A packaged Concord pins the library's bytes, which depend on the compiler.
 want=$(sed -n 's/^toolchain //p' go.mod)
+[ -n "$want" ] || want=$(sed -n 's/^go /go/p' go.mod)
 have=$(GOTOOLCHAIN=local "$go" env GOVERSION)
 [ "$have" = "$want" ] || { echo "build.sh: the Tailscale library is built with $want, not $have" >&2; exit 1; }
 tags=$(tr '\n' ' ' < omit-tags.txt)

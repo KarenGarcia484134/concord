@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 13
+#define CTS_ABI_VERSION 14
 
 #define CTS_CONTROL_OK 0
 #define CTS_CONTROL_FAILED 1
@@ -265,6 +265,63 @@ static inline void cts_call_conn_close(const cts_callbacks *cb, int64_t conn) {
 static inline void cts_call_control_reply(const cts_callbacks *cb, uint64_t id, int32_t result,
                                           const char *text, size_t len) {
     cb->control_reply(cb->user, id, result, text, len);
+}
+
+typedef struct {
+    void *user;
+    int32_t (*prepare_socket)(void *, int64_t, int32_t, int32_t, const char *, size_t);
+    void (*event)(void *, int32_t, const char *, size_t);
+    int32_t (*verbose)(void *);
+    int64_t (*stream_rx)(void *, int64_t, const uint8_t *, size_t);
+    void (*stream_rx_end)(void *, int64_t, const char *, size_t);
+    void (*stream_tx_ready)(void *, int64_t);
+    void (*udp_rx)(void *, int64_t, const uint8_t *, size_t);
+    void (*udp_rx_end)(void *, int64_t, const char *, size_t);
+    void (*pkt_rx)(void *, const uint8_t *, size_t);
+} ctb_callbacks;
+
+/* The callback table is copied; user stays live until ctb_stop returns. */
+int64_t ctb_start(char *, size_t, ctb_callbacks *, char *, size_t *);
+int32_t ctb_capabilities(int64_t);
+int32_t ctb_alive(int64_t);
+void ctb_stop(int64_t);
+int64_t ctb_stream_open(int64_t, char *, size_t, int64_t, char *, size_t *);
+/* A zero-length write polls TX drain. Close-write can return CTS_IO_AGAIN
+   until the half-close completes. Both wake through stream_tx_ready. */
+int64_t ctb_stream_write(int64_t, uint8_t *, size_t);
+int32_t ctb_stream_close_write(int64_t);
+void ctb_stream_rx_ready(int64_t);
+void ctb_stream_close(int64_t);
+int64_t ctb_udp_open(int64_t, char *, size_t, int64_t, char *, size_t *);
+int32_t ctb_udp_send(int64_t, uint8_t *, size_t);
+void ctb_udp_close(int64_t);
+int32_t ctb_pkt_tx(int64_t, uint8_t *, size_t);
+
+static inline int32_t ctb_prepare(const ctb_callbacks *cb, int64_t fd, int32_t family,
+                                  int32_t datagram, const char *addr, size_t len) {
+    return cb->prepare_socket(cb->user, fd, family, datagram, addr, len);
+}
+static inline void ctb_event(const ctb_callbacks *cb, int32_t kind, const char *msg, size_t len) {
+    cb->event(cb->user, kind, msg, len);
+}
+static inline int32_t ctb_verbose(const ctb_callbacks *cb) { return cb->verbose(cb->user); }
+static inline int64_t ctb_rx(const ctb_callbacks *cb, int64_t id, const uint8_t *buf, size_t len) {
+    return cb->stream_rx(cb->user, id, buf, len);
+}
+static inline void ctb_rx_end(const ctb_callbacks *cb, int64_t id, const char *err, size_t len) {
+    cb->stream_rx_end(cb->user, id, err, len);
+}
+static inline void ctb_tx_ready(const ctb_callbacks *cb, int64_t id) {
+    cb->stream_tx_ready(cb->user, id);
+}
+static inline void ctb_datagram(const ctb_callbacks *cb, int64_t id, const uint8_t *buf, size_t len) {
+    cb->udp_rx(cb->user, id, buf, len);
+}
+static inline void ctb_datagram_end(const ctb_callbacks *cb, int64_t id, const char *err, size_t len) {
+    cb->udp_rx_end(cb->user, id, err, len);
+}
+static inline void ctb_packet(const ctb_callbacks *cb, const uint8_t *buf, size_t len) {
+    cb->pkt_rx(cb->user, buf, len);
 }
 
 #endif

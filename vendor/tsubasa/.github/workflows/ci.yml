@@ -1,0 +1,37 @@
+name: ci
+
+# The tests are run before a push, on the machines the code is written and
+# tried on. What runs here is that the tree builds: on Linux and on Windows,
+# and for macOS from Linux, because a Mac is the hardest machine to get here
+# and a job that has waited a quarter of an hour for one is cancelled. What
+# needs a Mac itself is in workflows of its own (mac*.yml), which run when
+# what they try has changed.
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go vet ./...
+      - name: the same for macOS, from Linux
+        if: runner.os == 'Linux'
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: go build ./... && go vet ./...

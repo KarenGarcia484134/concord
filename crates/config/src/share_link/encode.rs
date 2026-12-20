@@ -102,6 +102,7 @@ pub fn encode_share_link(proxy: &Map) -> String {
         "hysteria" => hysteria(f),
         "hysteria2" => hysteria2(f),
         "tuic" => tuic(f),
+        "tsubasa" => tsubasa(f),
         "socks5" => socks(f, "socks5"),
         "http" => socks(f, if f.flag("tls") { "https" } else { "http" }),
         "anytls" => anytls(f),
@@ -109,6 +110,40 @@ pub fn encode_share_link(proxy: &Map) -> String {
         "mieru" => mieru(f),
         _ => String::new(),
     }
+}
+
+fn tsubasa(f: Fields<'_>) -> String {
+    let mut query = Query::new();
+    for key in [
+        "transport",
+        "sni",
+        "look",
+        "via",
+        "fec",
+        "paths",
+        "max-rate",
+        "hop",
+        "cc",
+        "mtu",
+        "window",
+        "streams-tcp",
+        "streams-udp",
+        "tun-addr",
+    ] {
+        set_if(&mut query, key, f.str(key));
+    }
+    if f.flag("obfs") {
+        set(&mut query, "obfs", "tls");
+    } else if f.str("obfs-prefix") == "none" {
+        set(&mut query, "obfs", "none");
+    }
+    share_url(
+        "tsubasa",
+        Some(user_text(&f.str("password"), None)),
+        &host_port(f),
+        &query,
+        &f.str("name"),
+    )
 }
 
 fn ss(f: Fields<'_>) -> String {

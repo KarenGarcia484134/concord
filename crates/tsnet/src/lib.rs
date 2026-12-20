@@ -1,12 +1,9 @@
 #![allow(
     unsafe_code,
-    reason = "the Tailscale node is a Go library behind a C ABI, loaded at run time"
+    reason = "the Go library exposes a C ABI loaded at run time"
 )]
 
-//! The Tailscale node runs in a Go library (`go/`, tsnet from sagernet/tailscale) that is only
-//! loaded when a profile has a tailscale node. Packets cross the C ABI in batches: Concord's
-//! userspace stack is the node's TUN device, so TCP, UDP and their lifetimes stay in Rust and
-//! the library sees IP packets only.
+//! Shared Go library for the Tailscale node and the tsubasa outbound.
 
 use std::ffi::{c_char, c_void};
 use std::io;
@@ -22,6 +19,7 @@ mod host;
 mod rx_ring;
 #[cfg(feature = "test-support")]
 mod test_support;
+pub mod tsubasa;
 
 pub use host::{Conns, Event, Host, Io, LoadError, Through, Waker};
 #[cfg(any(test, feature = "test-support"))]
@@ -29,10 +27,11 @@ pub use rx_ring::testing as rx_ring_testing;
 pub use rx_ring::{RX_SLOTS, RX_STRIDE, RxRing};
 #[cfg(feature = "test-support")]
 pub use test_support::{
-    StubFfiHooks, clear_stub_library_hooks, install_stub_library, take_wakes, test_waker, wait_wake,
+    StubFfiHooks, TsubasaFixture, clear_stub_library_hooks, install_stub_library, take_wakes,
+    test_waker, wait_wake,
 };
 
-const ABI_VERSION: i32 = 13;
+const ABI_VERSION: i32 = 14;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
@@ -119,6 +118,7 @@ pub struct Library {
     stop: StopFn,
     conn_ready: ReadyFn,
     runtime_bytes: Option<RuntimeBytesFn>,
+    tsubasa: tsubasa::Bindings,
     _lib: Option<concord_dylib::Library>,
 }
 
@@ -256,10 +256,12 @@ impl Library {
         let link_ptr = get_ptr("cts_link_changed")?;
         let stop_ptr = get_ptr("cts_stop")?;
         let ready_ptr = get_ptr("cts_conn_ready")?;
+        let tsubasa = tsubasa::Bindings::bind(&mut get_ptr)?;
         // SAFETY: ABI version and RX ring layout matched above; each remaining symbol matches its
         // `go/cts.h` and `go/main.go` signature.
         Ok(unsafe {
             Bound {
+                tsubasa,
                 runtime_bytes: get_ptr("cts_runtime_bytes")
                     .ok()
                     .map(|ptr| std::mem::transmute::<*const c_void, RuntimeBytesFn>(ptr)),
@@ -292,6 +294,7 @@ struct Bound {
     stop: StopFn,
     conn_ready: ReadyFn,
     runtime_bytes: Option<RuntimeBytesFn>,
+    tsubasa: tsubasa::Bindings,
 }
 
 impl Bound {
@@ -301,6 +304,7 @@ impl Bound {
 
     fn with_optional_lib(self, lib: Option<concord_dylib::Library>) -> Library {
         Library {
+            tsubasa: self.tsubasa,
             runtime_bytes: self.runtime_bytes,
             start: self.start,
             rx_ring_acquire: self.rx_ring_acquire,
@@ -1118,6 +1122,27 @@ mod tests {
     }
 
     #[test]
+    fn missing_tsubasa_symbol_is_a_bind_error() {
+        let result = tsubasa::Bindings::bind(|name| {
+            if name == "ctb_udp_send" {
+                return Err(LoadError::Symbol {
+                    name: LIBRARY_NAME.into(),
+                    symbol: name,
+                    cause: "missing test symbol".into(),
+                });
+            }
+            tsubasa::tests::stub_symbol(name)
+        });
+        assert!(matches!(
+            result,
+            Err(LoadError::Symbol {
+                symbol: "ctb_udp_send",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn matching_current_abi_layout_binds_all_symbols() {
         let res = Library::bind_with(|name| match name {
             "cts_abi_version" => Ok(stub_abi_current as *const c_void),
@@ -1133,6 +1158,7 @@ mod tests {
             "cts_link_changed" => Ok(stub_link as *const c_void),
             "cts_stop" => Ok(stub_stop as *const c_void),
             "cts_conn_ready" => Ok(stub_ready as *const c_void),
+            name if name.starts_with("ctb_") => tsubasa::tests::stub_symbol(name),
             other => Err(LoadError::Symbol {
                 name: LIBRARY_NAME.to_string(),
                 symbol: other,
@@ -1234,6 +1260,7 @@ mod tests {
             "cts_link_changed" => Ok(stub_link as *const c_void),
             "cts_stop" => Ok(stub_stop_record as *const c_void),
             "cts_conn_ready" => Ok(stub_ready as *const c_void),
+            name if name.starts_with("ctb_") => tsubasa::tests::stub_symbol(name),
             other => Err(LoadError::Symbol {
                 name: LIBRARY_NAME.to_string(),
                 symbol: other,
