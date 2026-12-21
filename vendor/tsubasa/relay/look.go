@@ -138,7 +138,10 @@ func lookHandshake(wc wireConn, cfg Config, path *crypto.PathJoin, within time.D
 		return nil
 	}
 	start := time.Now()
-	end := start.Add(within)
+	end := cfg.handshakeDeadline(start, within)
+	if err := cfg.handshakeErr(); err != nil {
+		return nil, 0, err
+	}
 	if err := send(flight); err != nil {
 		return nil, 0, err
 	}
@@ -152,6 +155,9 @@ func lookHandshake(wc wireConn, cfg Config, path *crypto.PathJoin, within time.D
 		_ = wc.SetReadDeadline(next)
 		n, err := wc.Read(buf)
 		if err != nil {
+			if cerr := cfg.handshakeErr(); cerr != nil {
+				return nil, 0, cerr
+			}
 			if !isTimeout(err) {
 				return nil, 0, err
 			}
@@ -435,7 +441,10 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 	}
 	start := time.Now()
 	budget := cfg.handshakeLimit()
-	end := start.Add(budget)
+	end := cfg.handshakeDeadline(start, budget)
+	if err := cfg.handshakeErr(); err != nil {
+		return nil, 0, err
+	}
 	if err := send(hello); err != nil {
 		return nil, 0, err
 	}
@@ -449,6 +458,9 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 		_ = wc.SetReadDeadline(next)
 		n, err := wc.Read(buf)
 		if err != nil {
+			if cerr := cfg.handshakeErr(); cerr != nil {
+				return nil, 0, cerr
+			}
 			if !isTimeout(err) {
 				return nil, 0, err
 			}

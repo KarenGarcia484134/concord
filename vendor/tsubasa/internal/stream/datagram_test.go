@@ -45,6 +45,10 @@ func TestUDPExFragmentOrderAndExpiry(t *testing.T) {
 	if len(s.dgIn) != 1 || string(s.dgIn[0]) != "hello world" {
 		t.Fatalf("completion order or expiry is wrong: %q", s.dgIn)
 	}
+	s.receiveDatagram(append([]byte{datagramSingle}, []byte("ok")...), now.Add(2*fragmentExpiry))
+	if len(s.fragments) != 0 || len(s.dgIn) != 2 || string(s.dgIn[1]) != "ok" {
+		t.Fatalf("single datagram did not sweep expired fragment: pending=%d got=%q", len(s.fragments), s.dgIn)
+	}
 }
 
 // datagramFlow opens a stream for datagrams and returns both ends of it.

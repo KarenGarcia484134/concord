@@ -127,10 +127,19 @@ func (w *fullConeSocket) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := w.server.checkTarget("udp", dst.String(), nil); err != nil {
+	if dst.IP == nil || dst.Port <= 0 || dst.Port > 65535 {
+		return 0, errAddressedDatagram
+	}
+	ip, ok := netip.AddrFromSlice(dst.IP)
+	if !ok {
+		return 0, errAddressedDatagram
+	}
+	ap := netip.AddrPortFrom(ip.Unmap(), uint16(dst.Port))
+	if err := w.server.checkTarget("udp", ap.String(), nil); err != nil {
 		return 0, err
 	}
-	if _, err := w.WriteToUDP(data, dst); err != nil {
+	target := &net.UDPAddr{IP: ap.Addr().AsSlice(), Port: dst.Port, Zone: dst.Zone}
+	if _, err := w.WriteToUDP(data, target); err != nil {
 		return 0, err
 	}
 	return len(p), nil

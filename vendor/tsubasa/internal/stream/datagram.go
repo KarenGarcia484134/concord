@@ -151,6 +151,11 @@ func (s *Stream) receiveDatagram(p []byte, now time.Time) bool {
 }
 
 func (s *Stream) decodeDatagram(p []byte, now time.Time) []byte {
+	for id, assembly := range s.fragments {
+		if !now.Before(assembly.until) {
+			delete(s.fragments, id)
+		}
+	}
 	limit := MaxFragmentedDatagram
 	if s.addr == "" || s.addr == "udp:*" {
 		limit += addressEnvelope
@@ -168,11 +173,6 @@ func (s *Stream) decodeDatagram(p []byte, now time.Time) []byte {
 	index, total := int(p[3]), int(p[4])
 	if total < 2 || total > maxDatagramsOut || index >= total {
 		return nil
-	}
-	for id, assembly := range s.fragments {
-		if !now.Before(assembly.until) {
-			delete(s.fragments, id)
-		}
 	}
 	a := s.fragments[id]
 	if a == nil {

@@ -50,6 +50,7 @@ const maxDatagram = 65535
 // client discovers the real window at runtime and pushes it to the server.
 type Config struct {
 	handshakeBudget time.Duration
+	handshakeCtx    context.Context
 	PSK             []byte
 	Win             sizing.Window
 	MaxWire         int
@@ -983,7 +984,9 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 	if ss.adoption.Load() == adoptionPending {
 		for _, ev := range evs {
 			if ev.Type == link.EventData || ev.Type == link.EventStream {
-				ss.adoption.CompareAndSwap(adoptionPending, adoptionConfirmed)
+				if ss.adoption.CompareAndSwap(adoptionPending, adoptionConfirmed) {
+					s.retirePendingSiblings(ss)
+				}
 				break
 			}
 		}
@@ -1269,23 +1272,8 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, key *serverKey
 		s.cfg.logf("session id collision %d; rejecting new handshake", l.ID())
 		return
 	}
-	// Concord: a retried handshake replaces a recent session that carried no data.
-	var duplicates []*serverSession
-	for id, old := range s.sessions {
-		if old.key == key && now.Sub(old.created) < handshakeTimeout {
-			peer, _ := old.snapshot()
-			if peer != nil && peer.AddrPort() == addr.AddrPort() &&
-				old.adoption.CompareAndSwap(adoptionPending, adoptionRetired) {
-				delete(s.sessions, id)
-				duplicates = append(duplicates, old)
-			}
-		}
-	}
 	s.sessions[l.ID()] = ss
 	s.mu.Unlock()
-	for _, old := range duplicates {
-		s.closeSession(old)
-	}
 	if err := answer(ss); err != nil {
 		s.cfg.logf("write resp: %v", err)
 		s.drop(ss)
@@ -1566,7 +1554,9 @@ func (s *Server) reaper(ctx context.Context) {
 			if set, ok := s.conn.(*PortSet); ok {
 				set.prune(time.Now())
 			}
-			cutoff := time.Now().Add(-s.cfg.idle())
+			now := time.Now()
+			cutoff := now.Add(-s.cfg.idle())
+			pendingCutoff := now.Add(-2 * handshakeTimeout)
 			type expiredSession struct {
 				id uint32
 				ss *serverSession
@@ -1581,7 +1571,12 @@ func (s *Server) reaper(ctx context.Context) {
 					ss.sentSeen = n
 					ss.touch(0, nil)
 				}
-				if _, last := ss.snapshot(); last.Before(cutoff) {
+				_, last := ss.snapshot()
+				limit := cutoff
+				if ss.adoption.Load() == adoptionPending && pendingCutoff.After(limit) {
+					limit = pendingCutoff
+				}
+				if last.Before(limit) {
 					delete(s.sessions, id)
 					expired = append(expired, expiredSession{id, ss})
 				}
@@ -1592,6 +1587,38 @@ func (s *Server) reaper(ctx context.Context) {
 				s.cfg.logf("session %d reaped (idle)", item.id)
 			}
 		}
+	}
+}
+
+func (s *Server) retirePendingSiblings(winner *serverSession) {
+	peer, _ := winner.snapshot()
+	if peer == nil {
+		return
+	}
+	want := peer.AddrPort()
+	var duplicates []*serverSession
+	s.mu.Lock()
+	for id, old := range s.sessions {
+		if old == winner || old.key != winner.key {
+			continue
+		}
+		delta := winner.created.Sub(old.created)
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta >= handshakeTimeout {
+			continue
+		}
+		oldPeer, _ := old.snapshot()
+		if oldPeer != nil && oldPeer.AddrPort() == want &&
+			old.adoption.CompareAndSwap(adoptionPending, adoptionRetired) {
+			delete(s.sessions, id)
+			duplicates = append(duplicates, old)
+		}
+	}
+	s.mu.Unlock()
+	for _, old := range duplicates {
+		s.closeSession(old)
 	}
 }
 
@@ -2040,16 +2067,29 @@ func (c *Client) Start(ctx context.Context) error {
 		budget = 2 * handshakeRetry
 	}
 	for {
-		if err := c.handshakeWithin(budget); err == nil {
+		if err := c.handshakeWith(ctx, budget); err == nil {
 			break
 		} else {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			c.cfg.logf("handshake: %v (retrying)", err)
 			c.rotateServer() // try the next server (no-op with one)
+		}
+		wait := backoff
+		if len(c.servers) > 1 {
+			wait = 0
+		}
+		if wait == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(wait):
 			if backoff < 3*time.Second {
 				backoff *= 2
 			}
@@ -2701,16 +2741,36 @@ func (c Config) handshakeLimit() time.Duration {
 // one is answered or the timeout runs out. Each is a fresh handshake with its
 // own ephemeral key -- a server takes the same init only once -- and an answer
 // to any of them is taken, so a late answer to an early init is not wasted.
+func (c Config) handshakeDeadline(start time.Time, within time.Duration) time.Time {
+	end := start.Add(within)
+	if c.handshakeCtx != nil {
+		if dl, ok := c.handshakeCtx.Deadline(); ok && dl.Before(end) {
+			return dl
+		}
+	}
+	return end
+}
+
+func (c Config) handshakeErr() error {
+	if c.handshakeCtx != nil {
+		return c.handshakeCtx.Err()
+	}
+	return nil
+}
+
 func handshakeOver(tun wireConn, cfg Config) (*crypto.Session, time.Duration, error) {
 	type attempt struct {
 		init *crypto.Initiator
 		sent time.Time
 	}
 	var tries []attempt
-	end := time.Now().Add(cfg.handshakeLimit())
+	end := cfg.handshakeDeadline(time.Now(), cfg.handshakeLimit())
 	wait := handshakeRetry
 	buf := make([]byte, 2048)
 	for {
+		if err := cfg.handshakeErr(); err != nil {
+			return nil, 0, err
+		}
 		init, err := cfg.newInitiator()
 		if err != nil {
 			return nil, 0, err
@@ -2733,6 +2793,9 @@ func handshakeOver(tun wireConn, cfg Config) (*crypto.Session, time.Duration, er
 			_ = tun.SetReadDeadline(next)
 			n, err := tun.Read(buf)
 			if err != nil {
+				if cerr := cfg.handshakeErr(); cerr != nil {
+					return nil, 0, cerr
+				}
 				if isTimeout(err) && time.Now().Before(end) {
 					break // send another
 				}
@@ -2809,6 +2872,14 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		wc = udp
 	}
 	cfg = cfg.linkConfig()
+	if err := cfg.handshakeErr(); err != nil {
+		wc.Close()
+		return nil, nil, err
+	}
+	if cfg.handshakeCtx != nil {
+		stop := context.AfterFunc(cfg.handshakeCtx, func() { _ = wc.SetReadDeadline(time.Now()) })
+		defer stop()
+	}
 	var tun wireConn
 	var sess *crypto.Session
 	var rtt time.Duration
@@ -2936,12 +3007,13 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 }
 
 func (c *Client) handshake() error {
-	return c.handshakeWithin(0)
+	return c.handshakeWith(nil, 0)
 }
 
-func (c *Client) handshakeWithin(budget time.Duration) error {
+func (c *Client) handshakeWith(ctx context.Context, budget time.Duration) error {
 	server := c.currentServer()
 	cfg := c.cfg
+	cfg.handshakeCtx = ctx
 	cfg.handshakeBudget = budget
 	curFakeTCP := c.currentWireFakeTCP()
 	if curFakeTCP { // explicit fake-TCP, or transport=auto chose fake-TCP for this (re)handshake

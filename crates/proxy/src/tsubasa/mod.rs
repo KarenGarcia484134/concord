@@ -9,7 +9,7 @@ mod tests;
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -37,6 +37,7 @@ struct Tsubasa {
     opts: TsubasaOpts,
     inner: Vec<IpAddr>,
     ports: Vec<u16>,
+    port_cursor: AtomicUsize,
     tasks: Tasks,
     slot: Arc<SessionSlot<Session>>,
     library: LoadLibrary,
@@ -83,7 +84,13 @@ impl Tsubasa {
         let mut addrs = Vec::new();
         let ips = std::iter::once(first)
             .chain(ips.v4.into_iter().chain(ips.v6).filter(|ip| *ip != first));
-        for &port in &self.ports {
+        let start = self.port_cursor.load(Ordering::Relaxed) % self.ports.len();
+        for &port in self
+            .ports
+            .iter()
+            .skip(start)
+            .chain(self.ports.iter().take(start))
+        {
             for ip in ips.clone() {
                 let remote = SocketAddr::new(ip, port);
                 if self.egress.is_carried(cx, remote) {
@@ -109,7 +116,7 @@ impl Tsubasa {
         });
         let library = self.library;
         let tasks = self.tasks.clone();
-        let session = self
+        let session = match self
             .tasks
             .spawn_blocking(move || -> io::Result<Arc<Session>> {
                 let lib = library().map_err(|err| io::Error::other(err.to_string()))?;
@@ -125,7 +132,17 @@ impl Tsubasa {
                 }))
             })
             .await
-            .map_err(io::Error::other)??;
+            .map_err(io::Error::other)
+        {
+            Ok(Ok(session)) => session,
+            Ok(Err(err)) => {
+                if self.ports.len() > 1 {
+                    self.port_cursor.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         self.tasks.spawn_detached(idle::evict_idle(
             Arc::downgrade(&session),
             Arc::downgrade(&self.slot),
@@ -267,6 +284,7 @@ fn build_with(
         opts: opts.clone(),
         inner,
         ports,
+        port_cursor: AtomicUsize::new(0),
         tasks: ctx.tasks.clone(),
         slot: Arc::default(),
         library,

@@ -466,22 +466,6 @@
       "tls"
     ]
   },
-  "proxy-options": {
-    "tsubasa": {
-      "ports": {
-        "type": "string",
-        "examples": [
-          "443,8443-8445"
-        ]
-      },
-      "tun-addr": {
-        "type": "string",
-        "examples": [
-          "10.9.0.2/24,fd09::2/64"
-        ]
-      }
-    }
-  },
   "rule-types": {
     "t0": [
       "DOMAIN",

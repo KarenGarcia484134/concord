@@ -746,4 +746,9 @@ func TestHeavyLossSettlesTrialEarlyAndStartsCooldown(t *testing.T) {
 	if s.onTrust || ps.load != 0.6 || ps.switchAfter != now.Add(15*time.Second) {
 		t.Fatalf("trial %v, load %.2f, cooldown %v", s.onTrust, ps.load, ps.switchAfter.Sub(now))
 	}
+	s2 := &pathSend{onTrust: true, promised: 0, replacedLoss: 0.6}
+	ps.finishTrial(s2, now.Add(20*time.Second), 0.1, ps.judge())
+	if s2.onTrust || math.Abs(ps.load-0.1) > 1e-9 {
+		t.Fatalf("full clean trial should lower load: trial %v, load %.2f", s2.onTrust, ps.load)
+	}
 }

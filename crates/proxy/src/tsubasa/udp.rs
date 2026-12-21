@@ -77,18 +77,29 @@ impl TsubasaUdpSession {
         match state.open.as_mut() {
             Some((Flows::FullCone(flow), _)) => flow.poll_recv(cx),
             Some((Flows::Legacy { flows, cursor }, session)) => {
-                for _ in 0..flows.len() {
-                    let index = *cursor % flows.len();
-                    match flows[index].poll_recv(cx) {
-                        Poll::Ready(Ok(packet)) => {
-                            *cursor = index + 1;
-                            return Poll::Ready(Ok(packet));
+                if !flows.is_empty() {
+                    let mut pos = *cursor % flows.len();
+                    let mut remaining = flows.len();
+                    while remaining > 0 && !flows.is_empty() {
+                        remaining -= 1;
+                        let index = pos % flows.len();
+                        match flows[index].poll_recv(cx) {
+                            Poll::Ready(Ok(packet)) => {
+                                *cursor = index + 1;
+                                return Poll::Ready(Ok(packet));
+                            }
+                            Poll::Ready(Err(_)) => {
+                                flows.shift_remove_index(index);
+                                if !flows.is_empty() {
+                                    pos = index % flows.len();
+                                }
+                            }
+                            Poll::Pending => {
+                                pos = (index + 1) % flows.len();
+                            }
                         }
-                        Poll::Ready(Err(_)) => {
-                            flows.swap_remove_index(index);
-                        }
-                        Poll::Pending => *cursor = index + 1,
                     }
+                    *cursor = pos;
                 }
                 if flows.is_empty() && !session.usable() {
                     Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))

@@ -118,51 +118,91 @@ func TestHandshakeGivesUpAtTheTimeout(t *testing.T) {
 	}
 }
 
-// Concord: two handshakes under one key and peer retire only the unconfirmed link.
+// Concord: confirming either retried handshake retires only its unconfirmed sibling.
 func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
-	ctx := t.Context()
-	cfg := Config{PSK: crypto.DerivePSK("handshake retry test"), MaxWire: 1452}
-	wire := udpListen(t)
-	defer wire.Close()
-	server := NewServer(wire, wire.LocalAddr().(*net.UDPAddr), cfg)
-	defer server.closeAllSessions()
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000}
-	adopt := func() *serverSession {
-		t.Helper()
-		init, err := crypto.NewInitiator(cfg.PSK)
-		if err != nil {
-			t.Fatal(err)
+	for _, winnerFirst := range []bool{true, false} {
+		name := "second_wins"
+		if winnerFirst {
+			name = "first_wins"
 		}
-		hello, err := init.Hello()
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, session, key, err := server.keys.accept(cfg, hello, -1, addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var result *serverSession
-		server.adopt(ctx, session, key, addr, func(s *serverSession) error {
-			result = s
-			return nil
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := Config{PSK: crypto.DerivePSK("handshake retry test"), MaxWire: 1452}
+			wire := udpListen(t)
+			defer wire.Close()
+			server := NewServer(wire, wire.LocalAddr().(*net.UDPAddr), cfg)
+			defer server.closeAllSessions()
+			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000}
+			adopt := func() *serverSession {
+				t.Helper()
+				init, err := crypto.NewInitiator(cfg.PSK)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hello, err := init.Hello()
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, session, key, err := server.keys.accept(cfg, hello, -1, addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result *serverSession
+				server.adopt(ctx, session, key, addr, func(s *serverSession) error {
+					result = s
+					return nil
+				})
+				if result == nil {
+					t.Fatal("handshake was not adopted")
+				}
+				return result
+			}
+			first, second := adopt(), adopt()
+			// Both remain open until the client confirms which answer it accepted.
+			select {
+			case <-first.done:
+				t.Fatal("first session retired before confirmation")
+			default:
+			}
+			winner, loser := second, first
+			if winnerFirst {
+				winner, loser = first, second
+			}
+			if !winner.adoption.CompareAndSwap(adoptionPending, adoptionConfirmed) {
+				t.Fatal("winner was not pending")
+			}
+			server.retirePendingSiblings(winner)
+			select {
+			case <-loser.done:
+			default:
+				t.Fatal("confirmation did not retire unconfirmed sibling")
+			}
+			third := adopt()
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			if len(server.sessions) != 2 || server.sessions[winner.link.ID()] != winner || server.sessions[third.link.ID()] != third {
+				t.Fatalf("confirmed and current session should remain, got %d sessions", len(server.sessions))
+			}
 		})
-		if result == nil {
-			t.Fatal("handshake was not adopted")
-		}
-		return result
 	}
-	first, second := adopt(), adopt()
-	select {
-	case <-first.done:
-	default:
-		t.Fatal("retried handshake left its predecessor open")
+}
+
+func TestHandshakeCancelsPromptlyOnContextDone(t *testing.T) {
+	blocked, local := udpListen(t), udpListen(t)
+	defer blocked.Close()
+	defer local.Close()
+	cfg := probeCfg()
+	client := NewClient(local, blocked.LocalAddr().(*net.UDPAddr), cfg, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 350*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := client.Start(ctx)
+	took := time.Since(start)
+	if err == nil {
+		t.Fatal("expected cancelled handshake to fail")
 	}
-	second.adoption.Store(adoptionConfirmed)
-	third := adopt()
-	server.mu.Lock()
-	defer server.mu.Unlock()
-	if len(server.sessions) != 2 || server.sessions[second.link.ID()] != second || server.sessions[third.link.ID()] != third {
-		t.Fatalf("confirmed and current session should remain, got %d sessions", len(server.sessions))
+	if took > time.Second {
+		t.Fatalf("handshake took %v to cancel on context deadline", took)
 	}
 }
 

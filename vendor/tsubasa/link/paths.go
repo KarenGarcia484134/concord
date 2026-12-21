@@ -647,11 +647,12 @@ func (ps *pathSet) updateRate(now time.Time, sent uint64) {
 
 func (ps *pathSet) finishTrial(s *pathSend, now time.Time, with, n float64) {
 	// Concord: a badly overloaded path can settle with fewer samples than a healthy one.
-	if n < ps.judge() && (n < joinSamples || with <= max(0.25, s.promised+0.20)) {
+	full := n >= ps.judge()
+	if !full && (n < joinSamples || with <= max(0.25, s.promised+0.20)) {
 		return
 	}
-	measured := 1 - (1-with)/max(1-s.promised, 1e-9)
-	if measured > ps.load {
+	measured := max(1-(1-with)/max(1-s.promised, 1e-9), 0)
+	if full || measured > ps.load {
 		ps.load, ps.loadRate = measured, max(ps.rate, ps.peakRate)
 	}
 	s.onTrust = false

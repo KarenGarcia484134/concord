@@ -104,6 +104,24 @@ func TestUDPExFallsBackWhenPeerOmitsCapability(t *testing.T) {
 	}
 }
 
+func TestFullConeRejectsLocalAndUnspecifiedTargets(t *testing.T) {
+	wire := udpListen(t)
+	defer wire.Close()
+	server := NewServer(wire, wire.LocalAddr().(*net.UDPAddr), Config{PSK: crypto.DerivePSK("udp guard"), MaxWire: 1452, Streams: true})
+	conn, err := server.openFullCone(t.Context(), "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, target := range []string{":53", "0.0.0.0:53", "[::]:53", "127.0.0.1:53", "[::1]:53"} {
+		wirePkt := append([]byte{byte(len(target))}, []byte(target)...)
+		wirePkt = append(wirePkt, "ping"...)
+		if _, err := conn.Write(wirePkt); err == nil {
+			t.Fatalf("expected target %q to be refused", target)
+		}
+	}
+}
+
 func udpExtensionPair(t *testing.T, change func(*Config)) *Client {
 	t.Helper()
 	ctx := t.Context()
