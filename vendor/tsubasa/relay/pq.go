@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -23,6 +24,7 @@ func pqWait(rtt time.Duration) time.Duration {
 
 // pqIO is the wire the exchange runs over.
 type pqIO struct {
+	ctx   context.Context
 	read  func([]byte) (int, error)
 	write func([]byte) error
 	// deadline bounds the next read. Nil on a wire that loses nothing (a stream):
@@ -55,9 +57,19 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 	}
 	wait := pqWait(rtt)
 	end := time.Now().Add(pqTimeout)
+	if io.ctx != nil {
+		if dl, ok := io.ctx.Deadline(); ok && dl.Before(end) {
+			end = dl
+		}
+	}
 	next := time.Now().Add(wait)
 	buf := make([]byte, maxDatagram)
 	for l.PQPending() {
+		if io.ctx != nil {
+			if err := io.ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if err := l.PQErr(); err != nil {
 			return fmt.Errorf("post-quantum exchange: %w", err)
 		}
@@ -82,6 +94,11 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 		}
 		n, err := io.read(buf)
 		if err != nil {
+			if io.ctx != nil {
+				if cerr := io.ctx.Err(); cerr != nil {
+					return cerr
+				}
+			}
 			if io.deadline != nil && isTimeout(err) {
 				continue
 			}

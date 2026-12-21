@@ -980,16 +980,9 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 	if err != nil {
 		return
 	}
-	// Concord: delivery and retirement compete for the pending session.
-	if ss.adoption.Load() == adoptionPending {
-		for _, ev := range evs {
-			if ev.Type == link.EventData || ev.Type == link.EventStream {
-				if ss.adoption.CompareAndSwap(adoptionPending, adoptionConfirmed) {
-					s.retirePendingSiblings(ss)
-				}
-				break
-			}
-		}
+	// Concord: any authenticated packet from the client confirms the winning handshake.
+	if ss.adoption.CompareAndSwap(adoptionPending, adoptionConfirmed) {
+		s.retirePendingSiblings(ss)
 	}
 	if ss.adoption.Load() == adoptionRetired {
 		return
@@ -1572,11 +1565,14 @@ func (s *Server) reaper(ctx context.Context) {
 					ss.touch(0, nil)
 				}
 				_, last := ss.snapshot()
-				limit := cutoff
-				if ss.adoption.Load() == adoptionPending && pendingCutoff.After(limit) {
-					limit = pendingCutoff
+				if ss.adoption.Load() == adoptionPending {
+					if last.Before(pendingCutoff) && ss.adoption.CompareAndSwap(adoptionPending, adoptionRetired) {
+						delete(s.sessions, id)
+						expired = append(expired, expiredSession{id, ss})
+					}
+					continue
 				}
-				if last.Before(limit) {
+				if last.Before(cutoff) {
 					delete(s.sessions, id)
 					expired = append(expired, expiredSession{id, ss})
 				}
@@ -1650,13 +1646,18 @@ const replacedGrace = 2 * time.Second
 // and never sent on. The current one stays until the client is heard on ss.
 func (s *Server) closeUnheard(ss *serverSession) {
 	cur := s.current.Load()
+	now := time.Now()
 	s.mu.Lock()
 	var old []*serverSession
 	for id, o := range s.sessions {
-		if o != ss && o != cur {
-			delete(s.sessions, id)
-			old = append(old, o)
+		if o == ss || o == cur {
+			continue
 		}
+		if o.adoption.Load() == adoptionPending && now.Sub(o.created) < handshakeTimeout {
+			continue
+		}
+		delete(s.sessions, id)
+		old = append(old, o)
 	}
 	s.mu.Unlock()
 	for _, o := range old {
@@ -2066,7 +2067,9 @@ func (c *Client) Start(ctx context.Context) error {
 		// Concord: allow one retransmission before rotating to the next startup address.
 		budget = 2 * handshakeRetry
 	}
+	attempts := 0
 	for {
+		attempts++
 		if err := c.handshakeWith(ctx, budget); err == nil {
 			break
 		} else {
@@ -2076,11 +2079,7 @@ func (c *Client) Start(ctx context.Context) error {
 			c.cfg.logf("handshake: %v (retrying)", err)
 			c.rotateServer() // try the next server (no-op with one)
 		}
-		wait := backoff
-		if len(c.servers) > 1 {
-			wait = 0
-		}
-		if wait == 0 {
+		if len(c.servers) > 1 && attempts%len(c.servers) != 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -2089,7 +2088,7 @@ func (c *Client) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(wait):
+		case <-time.After(backoff):
 			if backoff < 3*time.Second {
 				backoff *= 2
 			}
@@ -2911,6 +2910,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 	// Before anything else crosses: the keys that do not rest on X25519 alone.
 	answered := time.Now()
 	err = upgradeLink(pqIO{
+		ctx:      cfg.handshakeCtx,
 		read:     tun.Read,
 		write:    func(b []byte) error { _, err := tun.Write(b); return err },
 		deadline: tun.SetReadDeadline,

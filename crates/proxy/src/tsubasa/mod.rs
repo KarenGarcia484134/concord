@@ -37,7 +37,7 @@ struct Tsubasa {
     opts: TsubasaOpts,
     inner: Vec<IpAddr>,
     ports: Vec<u16>,
-    port_cursor: AtomicUsize,
+    port_cursor: Arc<AtomicUsize>,
     tasks: Tasks,
     slot: Arc<SessionSlot<Session>>,
     library: LoadLibrary,
@@ -116,12 +116,20 @@ impl Tsubasa {
         });
         let library = self.library;
         let tasks = self.tasks.clone();
-        let session = match self
+        let port_cursor = (self.ports.len() > 1).then(|| self.port_cursor.clone());
+        let session = self
             .tasks
             .spawn_blocking(move || -> io::Result<Arc<Session>> {
                 let lib = library().map_err(|err| io::Error::other(err.to_string()))?;
-                let client =
-                    TsubasaClient::start(lib, &config, host.clone()).map_err(io::Error::other)?;
+                let client = match TsubasaClient::start(lib, &config, host.clone()) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        if let Some(cursor) = &port_cursor {
+                            cursor.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(io::Error::other(err));
+                    }
+                };
                 Ok(Arc::new(Session {
                     client: Arc::new(client),
                     host,
@@ -132,17 +140,7 @@ impl Tsubasa {
                 }))
             })
             .await
-            .map_err(io::Error::other)
-        {
-            Ok(Ok(session)) => session,
-            Ok(Err(err)) => {
-                if self.ports.len() > 1 {
-                    self.port_cursor.fetch_add(1, Ordering::Relaxed);
-                }
-                return Err(err);
-            }
-            Err(err) => return Err(err),
-        };
+            .map_err(io::Error::other)??;
         self.tasks.spawn_detached(idle::evict_idle(
             Arc::downgrade(&session),
             Arc::downgrade(&self.slot),
@@ -284,7 +282,7 @@ fn build_with(
         opts: opts.clone(),
         inner,
         ports,
-        port_cursor: AtomicUsize::new(0),
+        port_cursor: Arc::new(AtomicUsize::new(0)),
         tasks: ctx.tasks.clone(),
         slot: Arc::default(),
         library,
