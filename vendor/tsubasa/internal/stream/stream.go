@@ -66,7 +66,8 @@ type Stream struct {
 	readDeadline                     time.Time
 	deadlineTimer                    *time.Timer
 
-	dgIn [][]byte // datagrams arrived and unread (datagram.go)
+	dgIn      [][]byte // datagrams arrived and unread (datagram.go)
+	fragments map[uint16]*datagramAssembly
 }
 
 // newStream is called with the connection's mu held.

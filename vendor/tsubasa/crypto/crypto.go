@@ -110,6 +110,9 @@ const CapDatagram Caps = 1 << 4
 // in order. Used only where both ends announce it.
 const CapCarry Caps = 1 << 5
 
+// Concord: CapUDPEx extends datagram payloads only when both peers announce it.
+const CapUDPEx Caps = 1 << 6
+
 // CapOldStream is how 1.0.0-rc.2 and its patch releases announced their
 // streams and the datagrams on them. Their stream packets are not the ones
 // this build reads, so it never announces these bits and no stream is opened
@@ -118,7 +121,7 @@ const CapCarry Caps = 1 << 5
 const CapOldStream Caps = 1<<1 | 1<<2
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | CapUDPEx
 
 // Optional handshake fields.
 const (

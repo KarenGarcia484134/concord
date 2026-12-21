@@ -9,6 +9,17 @@ import (
 	"github.com/AFK-in-RL/tsubasa/internal/fec"
 )
 
+// Concord: sparse lossless traffic keeps the configured repair floor.
+func TestLosslessThinFECUsesMinimumRedundancy(t *testing.T) {
+	cfg := FECConfig{MaxGen: 16, MinRedundancy: 1}
+	if got := cfg.redundancyFor(0, 5, 4, 1); got != 1 {
+		t.Fatalf("five lossless symbols: %d repairs, want 1", got)
+	}
+	if got := cfg.redundancyFor(0.2, 5, 4, 1); got <= 1 {
+		t.Fatalf("lossy sample used only %d repairs", got)
+	}
+}
+
 func TestFECConfigCapsGenerationToDecoderLimit(t *testing.T) {
 	if got := (FECConfig{}).maxGen(); got != 16 {
 		t.Fatalf("default maxGen = %d, want 16", got)

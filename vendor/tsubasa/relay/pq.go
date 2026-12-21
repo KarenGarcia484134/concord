@@ -107,7 +107,7 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 		caps &^= crypto.CapPQ
 	}
 	if c.oldStreams {
-		caps = caps&^(crypto.CapStream|crypto.CapDatagram) | crypto.CapOldStream
+		caps = caps&^(crypto.CapStream|crypto.CapDatagram|crypto.CapUDPEx) | crypto.CapOldStream
 	}
 	if c.bare && !c.noBare {
 		caps |= crypto.CapCarry

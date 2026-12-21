@@ -75,8 +75,9 @@ const (
 
 // serverStreams is one client's stream connection on a server.
 type serverStreams struct {
-	conn *rstream.Conn
-	cur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on
+	conn  *rstream.Conn
+	udpEx bool
+	cur   atomic.Pointer[serverSession] // the session the client last sent a stream packet on
 
 	// Used by the connection's goroutine alone, for SendBatch.
 	batch *batchWriter
@@ -100,6 +101,9 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 	if st == nil {
 		st = s.newServerStreams(ctx, k, ss, ev.Token)
 	}
+	if st.udpEx != supportsUDPEx(ss.link) {
+		return
+	}
 	st.cur.Store(ss)
 	st.conn.Receive(ev.Data)
 }
@@ -119,13 +123,14 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		if s.streamConns == nil {
 			s.streamConns = make(map[streamKey]*serverStreams)
 		}
-		st = &serverStreams{batch: newBatchWriter(s.conn)}
+		st = &serverStreams{batch: newBatchWriter(s.conn), udpEx: supportsUDPEx(ss.link)}
 		st.cur.Store(ss)
 		var sendBatch func([][]byte) error
 		if st.batch != nil {
 			sendBatch = func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) }
 		}
 		st.conn = rstream.New(rstream.Config{
+			UDPEx:        st.udpEx,
 			Client:       false,
 			Send:         func(p []byte) error { return s.sendStream(st, token, p) },
 			SendBatch:    sendBatch,
@@ -261,6 +266,15 @@ func (s *Server) serveUDP(ctx context.Context, str *rstream.Stream, target strin
 	if dial == nil {
 		dial = s.dialTarget("udp")
 	}
+	// Concord: a negotiated wildcard flow retains one socket across destinations.
+	if target == "*" {
+		if !str.UDPEx() {
+			cancel()
+			str.Reset(resetDialFailed)
+			return
+		}
+		dial = s.openFullCone
+	}
 	conn, err := dial(dctx, target)
 	cancel()
 	if err != nil {
@@ -325,16 +339,18 @@ func (s *Server) dialTarget(network string) func(context.Context, string) (net.C
 	if dial := s.cfg.Dial; dial != nil {
 		return func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, network, addr) }
 	}
-	d := net.Dialer{Timeout: streamDialTimeout, Control: func(n, address string, c syscall.RawConn) error {
-		if err := refuseLocalTarget(n, address, c); err != nil {
-			return err
-		}
-		if ap, err := netip.ParseAddrPort(address); err == nil && s.hub != nil && !s.cfg.ClientToClient && s.hub.holds(ap.Addr().Unmap()) {
-			return fmt.Errorf("refusing a stream to %v, a client's address: -client-to-client lets it through", ap.Addr())
-		}
-		return nil
-	}}
+	d := net.Dialer{Timeout: streamDialTimeout, Control: s.checkTarget}
 	return func(ctx context.Context, addr string) (net.Conn, error) { return d.DialContext(ctx, network, addr) }
+}
+
+func (s *Server) checkTarget(network, address string, conn syscall.RawConn) error {
+	if err := refuseLocalTarget(network, address, conn); err != nil {
+		return err
+	}
+	if ap, err := netip.ParseAddrPort(address); err == nil && s.hub != nil && !s.cfg.ClientToClient && s.hub.holds(ap.Addr().Unmap()) {
+		return fmt.Errorf("refusing a stream to %v, a client's address: -client-to-client lets it through", ap.Addr())
+	}
+	return nil
 }
 
 func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
@@ -403,6 +419,7 @@ type clientStreams struct {
 	conn   *rstream.Conn
 	token  uint32
 	server string
+	udpEx  bool
 }
 
 // StreamsAvailable says whether the current session carries streams.
@@ -482,6 +499,7 @@ func (c *Client) StreamsOpen() int {
 // one if there is none (or the one there was belongs to another server).
 func (c *Client) streamConn() *clientStreams {
 	server := c.currentServer().String()
+	udpEx := c.UDPExAvailable()
 	c.streamMu.Lock()
 	defer c.streamMu.Unlock()
 	if c.streams != nil {
@@ -489,7 +507,7 @@ func (c *Client) streamConn() *clientStreams {
 		case <-c.streams.conn.Done():
 			c.streams = nil
 		default:
-			if c.streams.server == server {
+			if c.streams.server == server && c.streams.udpEx == udpEx {
 				return c.streams
 			}
 			c.streams.conn.Close() // another server knows nothing of these streams
@@ -500,7 +518,7 @@ func (c *Client) streamConn() *clientStreams {
 	if _, err := rand.Read(tb[:]); err != nil {
 		return nil
 	}
-	cs := &clientStreams{token: binary.BigEndian.Uint32(tb[:]), server: server}
+	cs := &clientStreams{token: binary.BigEndian.Uint32(tb[:]), server: server, udpEx: udpEx}
 	initRTT := time.Duration(0)
 	c.mu.Lock()
 	if c.link != nil {
@@ -512,6 +530,7 @@ func (c *Client) streamConn() *clientStreams {
 	}
 	c.mu.Unlock()
 	cs.conn = rstream.New(rstream.Config{
+		UDPEx:        cs.udpEx,
 		Client:       true,
 		Send:         func(p []byte) error { return c.sendStream(cs.token, p) },
 		MaxPacket:    c.maxStreamPacket,
@@ -594,16 +613,18 @@ func (c *Client) onStream(ev link.Event) {
 func (c *Client) streamsAfterHandshake() {
 	server := c.currentServer().String()
 	ok := c.StreamsAvailable()
+	udpEx := c.UDPExAvailable()
 	c.streamMu.Lock()
 	cs := c.streams
-	if cs != nil && (cs.server != server || !ok) {
+	changed := cs != nil && (cs.server != server || !ok || cs.udpEx != udpEx)
+	if changed {
 		c.streams = nil
 	}
 	c.streamMu.Unlock()
 	if cs == nil {
 		return
 	}
-	if cs.server != server || !ok {
+	if changed {
 		cs.conn.Close()
 		return
 	}

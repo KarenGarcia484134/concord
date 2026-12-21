@@ -3,6 +3,7 @@
 package stream
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -28,6 +29,15 @@ import (
 var ErrDatagramTooLarge = errors.New("stream: datagram too large for a packet")
 
 const (
+	// Concord: UDPEx carries up to 4096 application bytes plus a destination envelope.
+	MaxFragmentedDatagram = 4096
+	addressEnvelope       = 256
+	datagramSingle        = 0
+	datagramFragment      = 1
+	fragmentHeader        = 5
+	fragmentExpiry        = 2 * time.Second
+	maxAssemblies         = 64
+
 	maxDatagramsOut  = 64                    // queued to go, all streams together
 	maxDatagramsIn   = 64                    // arrived and unread, each stream
 	datagramMaxAge   = 50 * time.Millisecond // queued longer than this, a datagram is dropped
@@ -47,12 +57,17 @@ func (c *Conn) MaxDatagram() int { return c.cfg.MaxPacket() - datagramOverhead }
 // It returns at once; a datagram that cannot go soon enough is dropped.
 func (s *Stream) SendDatagram(p []byte) error {
 	c := s.c
-	if len(p) > c.MaxDatagram() {
+	wire := c.MaxDatagram()
+	if !c.cfg.UDPEx && len(p) > wire {
 		return ErrDatagramTooLarge
 	}
 	s.mu.Lock()
 	err := s.err
 	gone := s.resetSent || s.resetRecv || s.writeClosed
+	limit := MaxFragmentedDatagram
+	if s.addr == "udp:*" {
+		limit += addressEnvelope
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -60,20 +75,136 @@ func (s *Stream) SendDatagram(p []byte) error {
 	if gone {
 		return net.ErrClosed
 	}
+	piece := wire - fragmentHeader
+	count := 1
+	if c.cfg.UDPEx {
+		if len(p) > limit || wire < 1 {
+			return ErrDatagramTooLarge
+		}
+		if len(p) > wire-1 {
+			if piece <= 0 {
+				return ErrDatagramTooLarge
+			}
+			count = (len(p) + piece - 1) / piece
+			if count > maxDatagramsOut {
+				return ErrDatagramTooLarge
+			}
+		}
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return ErrClosed
 	}
-	if len(c.dgOut) >= maxDatagramsOut {
-		c.dgOut[0] = outDatagram{}
-		c.dgOut = c.dgOut[1:]
-		c.dgDropped++
+	if shed := len(c.dgOut) + count - maxDatagramsOut; shed > 0 {
+		clear(c.dgOut[:shed])
+		c.dgOut = c.dgOut[shed:]
+		c.dgDropped += uint64(shed)
 	}
-	c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), time.Now()})
+	now := time.Now()
+	switch {
+	case !c.cfg.UDPEx:
+		c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), now})
+	case count == 1:
+		c.dgOut = append(c.dgOut, outDatagram{s, append([]byte{datagramSingle}, p...), now})
+	default:
+		c.dgNext++
+		for i, offset := 0, 0; offset < len(p); i, offset = i+1, offset+piece {
+			chunk := p[offset:min(offset+piece, len(p))]
+			frame := make([]byte, fragmentHeader+len(chunk))
+			frame[0], frame[3], frame[4] = datagramFragment, byte(i), byte(count)
+			binary.BigEndian.PutUint16(frame[1:3], c.dgNext)
+			copy(frame[fragmentHeader:], chunk)
+			c.dgOut = append(c.dgOut, outDatagram{s, frame, now})
+		}
+	}
 	c.mu.Unlock()
 	c.signal()
 	return nil
+}
+
+func (s *Stream) UDPEx() bool { return s.c.cfg.UDPEx }
+
+type datagramAssembly struct {
+	until  time.Time
+	chunks [][]byte
+	size   int
+	left   int
+}
+
+// Concord: reassemble only within the wire's bounded completion window.
+func (s *Stream) receiveDatagram(p []byte, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.resetRecv || s.resetSent || s.readClosed {
+		return false
+	}
+	if s.c.cfg.UDPEx {
+		p = s.decodeDatagram(p, now)
+		if p == nil {
+			return false
+		}
+	} else {
+		p = append([]byte(nil), p...)
+	}
+	return s.deliverDatagram(p)
+}
+
+func (s *Stream) decodeDatagram(p []byte, now time.Time) []byte {
+	limit := MaxFragmentedDatagram
+	if s.addr == "" || s.addr == "udp:*" {
+		limit += addressEnvelope
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	if p[0] == datagramSingle && len(p)-1 <= limit {
+		return append(make([]byte, 0, len(p)-1), p[1:]...)
+	}
+	if p[0] != datagramFragment || len(p) <= fragmentHeader {
+		return nil
+	}
+	id := binary.BigEndian.Uint16(p[1:3])
+	index, total := int(p[3]), int(p[4])
+	if total < 2 || total > maxDatagramsOut || index >= total {
+		return nil
+	}
+	for id, assembly := range s.fragments {
+		if !now.Before(assembly.until) {
+			delete(s.fragments, id)
+		}
+	}
+	a := s.fragments[id]
+	if a == nil {
+		if len(s.fragments) == maxAssemblies {
+			return nil
+		}
+		if s.fragments == nil {
+			s.fragments = make(map[uint16]*datagramAssembly)
+		}
+		a = &datagramAssembly{until: now.Add(fragmentExpiry), chunks: make([][]byte, total), left: total}
+		s.fragments[id] = a
+	}
+	if total != len(a.chunks) || a.chunks[index] != nil {
+		return nil
+	}
+	chunk := p[fragmentHeader:]
+	a.size += len(chunk)
+	if a.size > limit {
+		delete(s.fragments, id)
+		return nil
+	}
+	a.chunks[index] = append([]byte(nil), chunk...)
+	a.left--
+	if a.left != 0 {
+		return nil
+	}
+	delete(s.fragments, id)
+	out := make([]byte, 0, a.size)
+	for _, chunk := range a.chunks {
+		out = append(out, chunk...)
+	}
+	return out
 }
 
 // ReadDatagram returns the next datagram the peer sent on the stream, waiting
@@ -106,18 +237,14 @@ func (s *Stream) ReadDatagram() ([]byte, error) {
 
 // pushDatagram keeps a datagram that arrived, dropping the oldest unread one
 // when the stream holds maxDatagramsIn.
-func (s *Stream) pushDatagram(p []byte) (overrun bool) {
-	s.mu.Lock()
-	if !s.resetRecv && !s.resetSent && !s.readClosed {
-		if len(s.dgIn) >= maxDatagramsIn {
-			s.dgIn[0] = nil
-			s.dgIn = s.dgIn[1:]
-			overrun = true
-		}
-		s.dgIn = append(s.dgIn, p)
-		s.cond.Broadcast()
+func (s *Stream) deliverDatagram(p []byte) (overrun bool) {
+	if len(s.dgIn) >= maxDatagramsIn {
+		s.dgIn[0] = nil
+		s.dgIn = s.dgIn[1:]
+		overrun = true
 	}
-	s.mu.Unlock()
+	s.dgIn = append(s.dgIn, p)
+	s.cond.Broadcast()
 	return overrun
 }
 

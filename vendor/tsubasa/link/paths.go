@@ -110,6 +110,9 @@ const (
 
 	// The active paths are chosen again this often.
 	evalEvery = 250 * time.Millisecond
+
+	// Concord: keep send-rate history on the same timescale as cc's loss estimate.
+	loadMemory = 15 * time.Second
 )
 
 // PathStat is what a link knows of one path.
@@ -148,8 +151,9 @@ type pathSend struct {
 	// A path taken up for what it lost while it carried nothing is held to
 	// that until it has carried enough to say what it loses with the
 	// traffic on it (pathSet.load).
-	onTrust  bool
-	promised float64
+	onTrust      bool
+	promised     float64
+	replacedLoss float64
 
 	// Of the datagrams that call for a report from the other end (everything but
 	// reports themselves):
@@ -183,11 +187,13 @@ type pathSet struct {
 	// now, less this share. It was measured at the rate the session then
 	// sent at, and counts in proportion while the session sends less. All
 	// under mu.
-	load     float64
-	loadRate float64 // datagrams a second when it was measured
-	rate     float64 // and now, over the last evaluations
-	rateSent uint64
-	rateAt   time.Time
+	load        float64
+	loadRate    float64 // datagrams a second when it was measured
+	rate        float64 // and now, over the last evaluations
+	peakRate    float64
+	rateSent    uint64
+	rateAt      time.Time
+	switchAfter time.Time
 }
 
 func (ps *pathSet) init() {
@@ -580,7 +586,7 @@ func (l *Link) evaluatePaths(now time.Time) {
 		if l.paths[i].est.LossCounted() >= ps.judge() {
 			ps.send[i].judged = true
 		}
-		c.judged, c.onTrust = ps.send[i].judged, ps.send[i].onTrust
+		c.judged = ps.send[i].judged
 		c.paired = true
 		for j := range ps.send {
 			if j != i && ps.send[j].open {
@@ -594,11 +600,28 @@ func (l *Link) evaluatePaths(now time.Time) {
 	for i := range ps.send {
 		sent += ps.send[i].sent.Load()
 	}
-	if dt := now.Sub(ps.rateAt).Seconds(); !ps.rateAt.IsZero() && dt > 0 {
-		ps.rate += (float64(sent-ps.rateSent)/dt - ps.rate) / 4
+	ps.updateRate(now, sent)
+	for i := range cands {
+		c := &cands[i]
+		s := &ps.send[c.id]
+		if s.onTrust && isActive(current, c.id) {
+			with, n := l.paths[c.id].est.LossSince(int(c.id))
+			ps.finishTrial(s, now, with, n)
+		}
+		c.onTrust = s.onTrust
 	}
-	ps.rateSent, ps.rateAt = sent, now
+	if now.Before(ps.switchAfter) {
+		for i := range cands {
+			cands[i].onTrust = true
+		}
+	}
 	next := choose(cands, current, int(ps.carry.Load()), ps.loadNow())
+	replacedLoss := -1.0
+	for _, c := range cands {
+		if !c.dead && isActive(current, c.id) && !isActive(next, c.id) {
+			replacedLoss = max(replacedLoss, c.loss)
+		}
+	}
 	for _, c := range cands {
 		s := &ps.send[c.id]
 		switch {
@@ -606,32 +629,44 @@ func (l *Link) evaluatePaths(now time.Time) {
 			s.onTrust = false
 		case !isActive(current, c.id) && c.known:
 			// Taken up on what it lost carrying nothing: counted from here.
-			s.onTrust, s.promised = true, c.loss
+			s.onTrust, s.promised, s.replacedLoss = true, c.loss, replacedLoss
 			l.paths[c.id].est.Mark(int(c.id))
-		case s.onTrust:
-			if with, n := l.paths[c.id].est.LossSince(int(c.id)); n >= ps.judge() {
-				// Of what it delivered without the traffic, the share it
-				// loses with it: what the next path to look better is held
-				// to. As measured, with nothing taken off for chance: a
-				// path's loss without traffic rests on a few keepalives, and
-				// with the doubt of those taken off, half of what a real
-				// limiter cost was left, and the traffic went from path to
-				// path as before.
-				ps.load, ps.loadRate = max(1-(1-with)/max(1-s.promised, 1e-9), 0), ps.rate
-				s.onTrust = false
-			}
 		}
 	}
 	ps.active.Store(&next)
 	ps.steadyLocked(cands, next)
 }
 
+func (ps *pathSet) updateRate(now time.Time, sent uint64) {
+	if elapsed := now.Sub(ps.rateAt); !ps.rateAt.IsZero() && elapsed > 0 {
+		ps.rate += (float64(sent-ps.rateSent)/elapsed.Seconds() - ps.rate) / 4
+		ps.peakRate = max(ps.rate, ps.peakRate*math.Exp(-float64(elapsed)/float64(loadMemory)))
+	}
+	ps.rateSent, ps.rateAt = sent, now
+}
+
+func (ps *pathSet) finishTrial(s *pathSend, now time.Time, with, n float64) {
+	// Concord: a badly overloaded path can settle with fewer samples than a healthy one.
+	if n < ps.judge() && (n < joinSamples || with <= max(0.25, s.promised+0.20)) {
+		return
+	}
+	measured := 1 - (1-with)/max(1-s.promised, 1e-9)
+	if measured > ps.load {
+		ps.load, ps.loadRate = measured, max(ps.rate, ps.peakRate)
+	}
+	s.onTrust = false
+	if s.replacedLoss >= 0 && with >= s.replacedLoss {
+		ps.switchAfter = now.Add(loadMemory)
+	}
+}
+
 // loadNow is what carrying the session's traffic costs a path at the rate
 // the session sends at now: what it was seen to cost, in proportion while
 // the session sends less than it did then.
 func (ps *pathSet) loadNow() float64 {
-	if ps.loadRate > 0 && ps.rate < ps.loadRate {
-		return ps.load * ps.rate / ps.loadRate
+	rate := max(ps.rate, ps.peakRate)
+	if ps.loadRate > 0 && rate < ps.loadRate {
+		return ps.load * rate / ps.loadRate
 	}
 	return ps.load
 }

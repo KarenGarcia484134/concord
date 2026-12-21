@@ -103,7 +103,7 @@ const lookResend = 300 * time.Millisecond
 // handshakeQUIC makes a session over a client's socket as a QUIC handshake. It
 // returns the session, upgraded, and how long it took from the first flight.
 func handshakeQUIC(wc wireConn, cfg Config) (*crypto.Session, time.Duration, error) {
-	return lookHandshake(wc, cfg, nil, handshakeTimeout)
+	return lookHandshake(wc, cfg, nil, cfg.handshakeLimit())
 }
 
 // lookHandshake is handshakeQUIC within a time of the caller's choosing and,
@@ -434,7 +434,8 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 		return nil
 	}
 	start := time.Now()
-	end := start.Add(handshakeTimeout)
+	budget := cfg.handshakeLimit()
+	end := start.Add(budget)
 	if err := send(hello); err != nil {
 		return nil, 0, err
 	}
@@ -452,7 +453,7 @@ func handshakeSegments(wc wireConn, cfg Config) (*crypto.Session, time.Duration,
 				return nil, 0, err
 			}
 			if !time.Now().Before(end) {
-				return nil, 0, fmt.Errorf("relay: no answer to the handshake in %v: %w", handshakeTimeout, err)
+				return nil, 0, fmt.Errorf("relay: no answer to the handshake in %v: %w", budget, err)
 			}
 			if err := send(hs.Hello()); err != nil { // not answered in time: the hello again
 				return nil, 0, err

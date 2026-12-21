@@ -154,7 +154,11 @@ func newKeyring(cfg Config) *keyring {
 	k.syn = newSynGate(psks)
 	caps := cfg.announced(crypto.Capabilities)
 	if !cfg.Streams {
-		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.CapOldStream // a server takes streams only when told to
+		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.CapOldStream | crypto.CapUDPEx
+	}
+	// Concord: an unconnected socket cannot use a caller-supplied connected dialer.
+	if cfg.Dial != nil {
+		caps &^= crypto.CapUDPEx
 	}
 	k.resp.Announce(caps)
 	if cfg.Look != "" {

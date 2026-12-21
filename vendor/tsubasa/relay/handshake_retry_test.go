@@ -7,6 +7,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/crypto"
 )
 
 // dialThrough dials a server through a wireLog and reports how long the dial
@@ -38,7 +40,7 @@ func dialThrough(t *testing.T, log *wireLog) (time.Duration, error) {
 }
 
 // The path loses the handshake-init, or the server's answer to it: the client
-// sends another after a quarter of a second, and the dial succeeds then rather
+// sends another after handshakeRetry, and the dial succeeds then rather
 // than after the whole timeout.
 func TestHandshakeIsSentAgainWhenNotAnswered(t *testing.T) {
 	for _, tc := range []struct {
@@ -56,8 +58,8 @@ func TestHandshakeIsSentAgainWhenNotAnswered(t *testing.T) {
 			if err != nil {
 				t.Fatalf("dial: %v", err)
 			}
-			// 250 ms before the second init, 500 more before the third, 1 s before the fourth.
-			limit := map[int]time.Duration{2: 600 * time.Millisecond, 4: 2300 * time.Millisecond}[tc.sent]
+			// Concord: leave scheduling headroom beyond the exponential retry intervals.
+			limit := map[int]time.Duration{2: time.Second, 4: 4800 * time.Millisecond}[tc.sent]
 			if took > limit {
 				t.Fatalf("the dial took %v, want under %v", took, limit)
 			}
@@ -78,13 +80,13 @@ func TestHandshakeIsSentAgainWhenNotAnswered(t *testing.T) {
 // An answer that comes after the client has sent its next init is still an
 // answer: the client keeps every handshake it began and finishes whichever is
 // answered. Here the second init never arrives, and the answer to the first
-// comes 350 ms late.
+// comes 800 ms late.
 func TestLateAnswerToAnEarlierHandshakeIsTaken(t *testing.T) {
 	log := &wireLog{
 		drop: func(toClient bool, i int) bool { return !toClient && i == 1 },
 		hold: func(toClient bool, i int) time.Duration {
 			if toClient && i == 0 {
-				return 350 * time.Millisecond
+				return 800 * time.Millisecond
 			}
 			return 0
 		},
@@ -93,8 +95,8 @@ func TestLateAnswerToAnEarlierHandshakeIsTaken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	if took < 300*time.Millisecond || took > 650*time.Millisecond {
-		t.Fatalf("the dial took %v; the only answer on the path arrived at about 350 ms, and the third init leaves at 750", took)
+	if took < 700*time.Millisecond || took > 1300*time.Millisecond {
+		t.Fatalf("the dial took %v; the only answer on the path arrived at about 800 ms, and the third init leaves at 1800", took)
 	}
 }
 
@@ -111,7 +113,75 @@ func TestHandshakeGivesUpAtTheTimeout(t *testing.T) {
 	if took < 850*time.Millisecond || took > 1500*time.Millisecond {
 		t.Fatalf("gave up after %v; the timeout is %v", took, handshakeTimeout)
 	}
-	if up, _ := log.snapshot(); len(up) != 3 {
-		t.Fatalf("the client sent %d handshake-inits in %v, want 3 (at 0, 250 and 750 ms)", len(up), handshakeTimeout)
+	if up, _ := log.snapshot(); len(up) != 2 {
+		t.Fatalf("the client sent %d handshake-inits in %v, want 2 (at 0 and 600 ms)", len(up), handshakeTimeout)
+	}
+}
+
+// Concord: two handshakes under one key and peer retire only the unconfirmed link.
+func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
+	ctx := t.Context()
+	cfg := Config{PSK: crypto.DerivePSK("handshake retry test"), MaxWire: 1452}
+	wire := udpListen(t)
+	defer wire.Close()
+	server := NewServer(wire, wire.LocalAddr().(*net.UDPAddr), cfg)
+	defer server.closeAllSessions()
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000}
+	adopt := func() *serverSession {
+		t.Helper()
+		init, err := crypto.NewInitiator(cfg.PSK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hello, err := init.Hello()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, session, key, err := server.keys.accept(cfg, hello, -1, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result *serverSession
+		server.adopt(ctx, session, key, addr, func(s *serverSession) error {
+			result = s
+			return nil
+		})
+		if result == nil {
+			t.Fatal("handshake was not adopted")
+		}
+		return result
+	}
+	first, second := adopt(), adopt()
+	select {
+	case <-first.done:
+	default:
+		t.Fatal("retried handshake left its predecessor open")
+	}
+	second.adoption.Store(adoptionConfirmed)
+	third := adopt()
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if len(server.sessions) != 2 || server.sessions[second.link.ID()] != second || server.sessions[third.link.ID()] != third {
+		t.Fatalf("confirmed and current session should remain, got %d sessions", len(server.sessions))
+	}
+}
+
+func TestStartupRotatesPastAnUnresponsivePort(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	blocked, listener, local := udpListen(t), udpListen(t), udpListen(t)
+	defer blocked.Close()
+	defer listener.Close()
+	defer local.Close()
+	cfg := probeCfg()
+	server := NewServer(listener, startEcho(ctx, t), cfg)
+	go server.Run(ctx)
+	addresses := []*net.UDPAddr{blocked.LocalAddr().(*net.UDPAddr), listener.LocalAddr().(*net.UDPAddr)}
+	client := NewMultiClient(local, addresses, cfg, 0)
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if client.currentServer().Port != addresses[1].Port {
+		t.Fatal("startup did not move to the second port")
 	}
 }

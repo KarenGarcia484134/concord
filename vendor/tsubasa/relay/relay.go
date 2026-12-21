@@ -49,24 +49,25 @@ const maxDatagram = 65535
 // Win/MaxWire are the *starting* shaping parameters; with Calibrate set, the
 // client discovers the real window at runtime and pushes it to the server.
 type Config struct {
-	PSK        []byte
-	Win        sizing.Window
-	MaxWire    int
-	Policy     sizing.Policy
-	Idle       time.Duration  // Server: reap sessions idle this long (0 -> 120s)
-	Calibrate  bool           // Client: run self-calibration after handshake
-	Calib      calib.Settings // Client: calibration tuning (MaxWire/Logger filled in if unset)
-	FEC        FECConfig      // forward error correction
-	Measure    bool           // send periodic ACKs so RTT/bandwidth can be estimated
-	CC         bool           // pace egress with the Copa controller (implies Measure)
-	CCCompete  bool           // CC: compete with buffer-filling cross-traffic instead of yielding
-	Report     time.Duration  // Client: emit a scorecard every interval (0 = off)
-	OnReport   func(string)   // Client: sink for rendered scorecards (default: Logger)
-	Failover   time.Duration  // Client: fail over to the next server after this much inbound silence (0 -> 5s)
-	Workers    int            // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)
-	Autotune   time.Duration  // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)
-	Obfs       bool           // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
-	ObfsPrefix string         // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)
+	handshakeBudget time.Duration
+	PSK             []byte
+	Win             sizing.Window
+	MaxWire         int
+	Policy          sizing.Policy
+	Idle            time.Duration  // Server: reap sessions idle this long (0 -> 120s)
+	Calibrate       bool           // Client: run self-calibration after handshake
+	Calib           calib.Settings // Client: calibration tuning (MaxWire/Logger filled in if unset)
+	FEC             FECConfig      // forward error correction
+	Measure         bool           // send periodic ACKs so RTT/bandwidth can be estimated
+	CC              bool           // pace egress with the Copa controller (implies Measure)
+	CCCompete       bool           // CC: compete with buffer-filling cross-traffic instead of yielding
+	Report          time.Duration  // Client: emit a scorecard every interval (0 = off)
+	OnReport        func(string)   // Client: sink for rendered scorecards (default: Logger)
+	Failover        time.Duration  // Client: fail over to the next server after this much inbound silence (0 -> 5s)
+	Workers         int            // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)
+	Autotune        time.Duration  // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)
+	Obfs            bool           // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
+	ObfsPrefix      string         // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)
 	// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":
 	// a session opens as a browser's QUIC handshake and every packet after is a
 	// QUIC short-header packet; it takes the obfuscation's place, and both ends
@@ -374,6 +375,10 @@ func (f FECConfig) redundancyFor(loss float64, symbols, k, minR int) int {
 	if minR < 1 {
 		minR = 1
 	}
+	// Concord: a small lossless sample keeps the baseline repair budget.
+	if loss == 0 && symbols > 0 && symbols < 32 {
+		return min(minR, f.maxR())
+	}
 	p := loss
 	if symbols > 0 {
 		p = wilsonUpper(loss, symbols, 1.645)
@@ -618,6 +623,8 @@ type serverSession struct {
 	rbMu       sync.Mutex      // serializes rb Push/Flush + writeUp (recv path vs reorderLoop)
 	done       chan struct{}   // closed when the session is reaped
 	born       uint64          // its number among the server's sessions, in the order made
+	created    time.Time
+	adoption   atomic.Uint32
 
 	fecMu    sync.Mutex
 	fecRest  calm   // fecLoops' own, kept here for the session that takes this one's place
@@ -638,6 +645,12 @@ type serverSession struct {
 	paths [crypto.MaxPaths]*net.UDPAddr // and each further one, by path
 	last  time.Time
 }
+
+const (
+	adoptionPending uint32 = iota
+	adoptionConfirmed
+	adoptionRetired
+)
 
 // maxInnerAddrs caps the inner addresses one session may claim, so a misbehaving
 // peer cannot grow the hub's routing table by spraying source addresses. A real
@@ -966,6 +979,18 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 	if err != nil {
 		return
 	}
+	// Concord: delivery and retirement compete for the pending session.
+	if ss.adoption.Load() == adoptionPending {
+		for _, ev := range evs {
+			if ev.Type == link.EventData || ev.Type == link.EventStream {
+				ss.adoption.CompareAndSwap(adoptionPending, adoptionConfirmed)
+				break
+			}
+		}
+	}
+	if ss.adoption.Load() == adoptionRetired {
+		return
+	}
 	// Roaming: the source is trusted only after the AEAD verified, and only
 	// of the newest packet of its path, so that one overtaken on the way does
 	// not send the answers back to a flow the path has left.
@@ -1231,7 +1256,8 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, key *serverKey
 		s.cfg.notef("the client at %v is 1.0.0-rc.2 to rc.2.5 (it announces those releases' streams, which this build does not read): no stream is opened "+
 			"with it, and what it sends goes as packets, until it is 1.0.0-rc.3 or later. Said once, of the first such client", addr)
 	}
-	ss := &serverSession{link: l, key: key, up: up, peer: addr, last: time.Now(), done: make(chan struct{}), born: s.born.Add(1)}
+	now := time.Now()
+	ss := &serverSession{link: l, key: key, up: up, peer: addr, last: now, created: now, done: make(chan struct{}), born: s.born.Add(1)}
 	if s.cfg.Reorder {
 		ss.rb = reorder.New(0, s.cfg.reorderDepth(), s.cfg.reorderHold())
 		ss.rb.AcceptLate(lateWindow)
@@ -1243,17 +1269,29 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, key *serverKey
 		s.cfg.logf("session id collision %d; rejecting new handshake", l.ID())
 		return
 	}
+	// Concord: a retried handshake replaces a recent session that carried no data.
+	var duplicates []*serverSession
+	for id, old := range s.sessions {
+		if old.key == key && now.Sub(old.created) < handshakeTimeout {
+			peer, _ := old.snapshot()
+			if peer != nil && peer.AddrPort() == addr.AddrPort() &&
+				old.adoption.CompareAndSwap(adoptionPending, adoptionRetired) {
+				delete(s.sessions, id)
+				duplicates = append(duplicates, old)
+			}
+		}
+	}
 	s.sessions[l.ID()] = ss
 	s.mu.Unlock()
+	for _, old := range duplicates {
+		s.closeSession(old)
+	}
 	if err := answer(ss); err != nil {
 		s.cfg.logf("write resp: %v", err)
-		s.mu.Lock()
-		if s.sessions[l.ID()] == ss {
-			delete(s.sessions, l.ID())
-		}
-		s.mu.Unlock()
-		close(ss.done)
-		_ = up.Close()
+		s.drop(ss)
+		return
+	}
+	if ss.adoption.Load() == adoptionRetired {
 		return
 	}
 	if key.name != "" {
@@ -1996,8 +2034,13 @@ func (c *Client) Start(ctx context.Context) error {
 		}
 	}
 	backoff := 200 * time.Millisecond
+	var budget time.Duration
+	if len(c.servers) > 1 {
+		// Concord: allow one retransmission before rotating to the next startup address.
+		budget = 2 * handshakeRetry
+	}
 	for {
-		if err := c.handshake(); err == nil {
+		if err := c.handshakeWithin(budget); err == nil {
 			break
 		} else {
 			c.cfg.logf("handshake: %v (retrying)", err)
@@ -2638,15 +2681,23 @@ func (c *Client) applyCalibration(win sizing.Window, maxWire int) {
 // later one waits twice as long as the one before.
 var (
 	handshakeTimeout = 5 * time.Second
-	handshakeRetry   = 250 * time.Millisecond
+	// Concord: the first retry leaves room for a long round trip.
+	handshakeRetry = 600 * time.Millisecond
 )
+
+func (c Config) handshakeLimit() time.Duration {
+	if c.handshakeBudget > 0 {
+		return min(c.handshakeBudget, handshakeTimeout)
+	}
+	return handshakeTimeout
+}
 
 // handshakeOver makes the handshake on a wire, and returns the session and the
 // round trip of the init that was answered.
 //
 // A handshake is two datagrams, and on the paths this is built for either is
 // lost about one time in seven. So the init is not sent once and waited on: a
-// new one goes after a quarter of a second, then after half, and so on, until
+// new one goes after handshakeRetry, then waits twice as long, until
 // one is answered or the timeout runs out. Each is a fresh handshake with its
 // own ephemeral key -- a server takes the same init only once -- and an answer
 // to any of them is taken, so a late answer to an early init is not wasted.
@@ -2656,7 +2707,7 @@ func handshakeOver(tun wireConn, cfg Config) (*crypto.Session, time.Duration, er
 		sent time.Time
 	}
 	var tries []attempt
-	end := time.Now().Add(handshakeTimeout)
+	end := time.Now().Add(cfg.handshakeLimit())
 	wait := handshakeRetry
 	buf := make([]byte, 2048)
 	for {
@@ -2885,8 +2936,13 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 }
 
 func (c *Client) handshake() error {
+	return c.handshakeWithin(0)
+}
+
+func (c *Client) handshakeWithin(budget time.Duration) error {
 	server := c.currentServer()
 	cfg := c.cfg
+	cfg.handshakeBudget = budget
 	curFakeTCP := c.currentWireFakeTCP()
 	if curFakeTCP { // explicit fake-TCP, or transport=auto chose fake-TCP for this (re)handshake
 		cfg.Transport = "faketcp"

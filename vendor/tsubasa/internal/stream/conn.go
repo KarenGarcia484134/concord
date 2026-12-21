@@ -28,6 +28,7 @@ import (
 
 // Config sets up one end of a connection.
 type Config struct {
+	UDPEx bool
 	// Client opens streams; the other end accepts them. (Stream numbers: odd
 	// from the client, even from the server.)
 	Client bool
@@ -168,15 +169,18 @@ type Conn struct {
 
 	mu      sync.Mutex // guards streams, nextID, closed
 	streams map[uint64]*Stream
+	ordered []*Stream
 	nextID  uint64
 	closed  bool
 
 	// Everything below belongs to the connection's goroutine.
-	pn       uint64
-	unacked  []*sentPacket // the numbered packets sent, from the far end's settled mark up, in order
-	listed   int           // their bytes
-	settled  uint64        // the bytes of those that were below it
-	inflight int           // listed, less what the far end says has arrived of them
+	nextStream [2]int
+	bulkTurn   bool
+	pn         uint64
+	unacked    []*sentPacket // the numbered packets sent, from the far end's settled mark up, in order
+	listed     int           // their bytes
+	settled    uint64        // the bytes of those that were below it
+	inflight   int           // listed, less what the far end says has arrived of them
 
 	srtt, rttvar    time.Duration
 	latestRTT       time.Duration
@@ -238,6 +242,7 @@ type Conn struct {
 	cr           careful
 	spurious     uint64        // packets the far end counted missing that arrived after all
 	dgOut        []outDatagram // datagrams queued to go (datagram.go), under mu
+	dgNext       uint16        // fragmented datagram ID, under mu
 	dgSent       uint64        // under mu
 	dgDropped    uint64        // under mu
 	dgRecv       uint64
@@ -488,6 +493,7 @@ func (c *Conn) Open(addr string) (*Stream, error) {
 	s := newStream(c, c.nextID, addr, true)
 	c.nextID += 2
 	c.streams[s.id] = s
+	c.ordered = append(c.ordered, s)
 	c.mu.Unlock()
 	c.signal()
 	return s, nil
@@ -774,7 +780,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 			c.onRepair(f, now)
 		case fDatagram:
 			if s := c.peerStream(f.id); s != nil {
-				if s.pushDatagram(append([]byte(nil), f.data...)) {
+				if s.receiveDatagram(f.data, now) {
 					c.dgOverrun++
 				}
 				c.dgRecv++
@@ -880,6 +886,7 @@ func (c *Conn) peerStream(id uint64) *Stream {
 	}
 	s := newStream(c, id, "", false)
 	c.streams[id] = s
+	c.ordered = append(c.ordered, s)
 	return s
 }
 
@@ -1598,28 +1605,43 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 	}
 	b, frames = c.fillDatagrams(b, maxPacket, frames)
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
-	for _, s := range c.streams {
-		ss = append(ss, s)
+	defer c.mu.Unlock()
+	// Concord: short streams go first, with a bulk turn after they fill a packet.
+	if c.bulkTurn {
+		b, frames = c.fillTier(1, b, maxPacket, frames)
 	}
-	c.mu.Unlock()
-	// Streams take turns from where the last packet left off, so one busy
-	// stream cannot starve the rest.
-	n := len(ss)
+	before := len(b)
+	b, frames = c.fillTier(0, b, maxPacket, frames)
+	c.bulkTurn = !c.bulkTurn && len(b) > before && maxPacket-len(b) <= streamFrameOverhead
+	if !c.bulkTurn {
+		b, frames = c.fillTier(1, b, maxPacket, frames)
+	}
+	return b, frames
+}
+
+const shortStreamBytes = 32 * 1024
+
+func (c *Conn) fillTier(tier int, b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
+	n := len(c.ordered)
+	start := c.nextStream[tier]
 	for k := 0; k < n; k++ {
-		s := ss[(int(c.pn)+k)%n]
-		room := maxPacket - len(b) - streamFrameOverhead
-		if room <= 0 {
-			return b, frames
+		if maxPacket-len(b) <= streamFrameOverhead {
+			break
 		}
-		b, frames = c.fillStream(s, b, maxPacket, frames)
+		i := (start + k) % n
+		s := c.ordered[i]
+		s.mu.Lock()
+		short := (s.local && !s.openSent) || s.sendNext < shortStreamBytes
+		if short == (tier == 0) {
+			b, frames = c.fillStream(s, b, maxPacket, frames)
+		}
+		s.mu.Unlock()
+		c.nextStream[tier] = (i + 1) % n
 	}
 	return b, frames
 }
 
 func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.resetSent || s.resetRecv {
 		return b, frames
 	}
@@ -1693,17 +1715,22 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 func (c *Conn) reap() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for id, s := range c.streams {
+	kept := c.ordered[:0]
+	for _, s := range c.ordered {
 		s.mu.Lock()
 		done := s.finished()
 		consumed, high := s.consumedTotal(), s.recvHigh
 		s.mu.Unlock()
 		if done {
 			c.connConsumedBase += consumed
-			delete(c.streams, id)
-			c.forgotten[id] = goneStream{time.Now(), high}
+			delete(c.streams, s.id)
+			c.forgotten[s.id] = goneStream{time.Now(), high}
+		} else {
+			kept = append(kept, s)
 		}
 	}
+	clear(c.ordered[len(kept):])
+	c.ordered = kept
 	if len(c.forgotten) > 1024 {
 		cut := time.Now().Add(-time.Minute)
 		for id, g := range c.forgotten {
