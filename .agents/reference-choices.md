@@ -23,6 +23,9 @@ commit. xtask's
 ## References
 
 - tsubasa v1.300.7 (`f235b014`), the relay and stream implementation used by the tsubasa outbound.
+  The Go FFI queues 256 KiB per stream (`crates/tsnet/go/tsubasa_stream.go`), enough for eight
+  32 KiB chunks while staying below the relay's 8 MiB default stream send buffer
+  (`vendor/tsubasa/internal/stream/conn.go:99-100`).
 - mihomo Alpha `3c0d10a5` with `easytier-go v0.0.0-20261111015056-2abb1676b475` (`go.mod:9`), the EasyTier outbound
   reference, and EasyTier `2abb1676`, the `easytier-core` revision Concord's EasyTier library links.
 - mihomo `v1.19.33` (`3f27ef39`), the bench's Go client. Its protocol libraries are the versions pinned in its

@@ -16,7 +16,7 @@ func TestTsubasaLoopback(t *testing.T) {
 			if mode == "quic" {
 				look = mode
 			}
-			fixture, err := startTsubasaFixture(look)
+			fixture, err := startTsubasaFixture(look, false)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -224,7 +224,12 @@ func (c *tsubasaClient) startTCP(o tsubasaConfig, servers []*net.UDPAddr, cfg re
 	dial := func(ctx context.Context) (net.Conn, error) {
 		var errs []error
 		for _, addr := range servers {
-			conn, err := relay.StreamDialerControl(addr.String(), tlsConfig, cfg.Control)(ctx)
+			try, cancel := ctx, func() {}
+			if len(servers) > 1 {
+				try, cancel = context.WithTimeout(ctx, 1200*time.Millisecond)
+			}
+			conn, err := relay.StreamDialerControl(addr.String(), tlsConfig, cfg.Control)(try)
+			cancel()
 			if err == nil {
 				c.mu.Lock()
 				if c.ctx.Err() != nil {
@@ -375,16 +380,27 @@ func ctb_capabilities(h C.int64_t) C.int32_t {
 		if c.native.DatagramsAvailable() {
 			caps |= 2
 		}
+		if c.native.UDPExAvailable() {
+			caps |= 4
+		}
 	}
 	return caps
 }
 
 //export ctb_alive
 func ctb_alive(h C.int64_t) C.int32_t {
-	if c := ctbGet[*tsubasaClient](h); c != nil && c.ctx.Err() == nil {
-		return 1
+	c := ctbGet[*tsubasaClient](h)
+	if c == nil || c.ctx.Err() != nil {
+		return 0
 	}
-	return 0
+	if c.native != nil {
+		select {
+		case <-c.native.WireClosed():
+			return 0
+		default:
+		}
+	}
+	return 1
 }
 
 //export ctb_stop

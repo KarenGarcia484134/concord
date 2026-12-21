@@ -1,3 +1,4 @@
+mod idle;
 mod packet;
 mod stream;
 mod udp;
@@ -5,8 +6,9 @@ mod udp;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -24,6 +26,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::session_slot::SessionSlot;
 
+use self::idle::{Activity, Lease};
 use self::packet::{Host, PacketStack};
 
 type LoadLibrary = fn() -> Result<&'static Library, &'static concord_tsnet::LoadError>;
@@ -32,9 +35,10 @@ struct Tsubasa {
     info: OutboundInfo,
     egress: Egress,
     opts: TsubasaOpts,
-    inner: Ipv4Addr,
+    inner: Vec<IpAddr>,
+    ports: Vec<u16>,
     tasks: Tasks,
-    slot: SessionSlot<Session>,
+    slot: Arc<SessionSlot<Session>>,
     library: LoadLibrary,
 }
 
@@ -43,6 +47,7 @@ struct Session {
     host: Arc<Host>,
     stack: OnceLock<PacketStack>,
     stopping: AtomicBool,
+    activity: Arc<Activity>,
     tasks: Tasks,
 }
 
@@ -55,6 +60,7 @@ impl Session {
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.activity.stopped();
         if let Some(stack) = self.stack.get() {
             stack.driver.stop();
         }
@@ -75,17 +81,19 @@ impl Tsubasa {
         let first = found.first();
         let ips = found.into_ips();
         let mut addrs = Vec::new();
-        for ip in
-            std::iter::once(first).chain(ips.v4.into_iter().chain(ips.v6).filter(|ip| *ip != first))
-        {
-            let remote = SocketAddr::new(ip, addr.port());
-            if self.egress.is_carried(cx, remote) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "tsubasa cannot open its carrier through a joined network",
-                ));
+        let ips = std::iter::once(first)
+            .chain(ips.v4.into_iter().chain(ips.v6).filter(|ip| *ip != first));
+        for &port in &self.ports {
+            for ip in ips.clone() {
+                let remote = SocketAddr::new(ip, port);
+                if self.egress.is_carried(cx, remote) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "tsubasa cannot open its carrier through a joined network",
+                    ));
+                }
+                addrs.push(remote.to_string());
             }
-            addrs.push(remote.to_string());
         }
         Ok(addrs)
     }
@@ -101,8 +109,9 @@ impl Tsubasa {
         });
         let library = self.library;
         let tasks = self.tasks.clone();
-        self.tasks
-            .spawn_blocking(move || {
+        let session = self
+            .tasks
+            .spawn_blocking(move || -> io::Result<Arc<Session>> {
                 let lib = library().map_err(|err| io::Error::other(err.to_string()))?;
                 let client =
                     TsubasaClient::start(lib, &config, host.clone()).map_err(io::Error::other)?;
@@ -111,11 +120,18 @@ impl Tsubasa {
                     host,
                     stack: OnceLock::new(),
                     stopping: AtomicBool::new(false),
+                    activity: Activity::new(),
                     tasks,
                 }))
             })
             .await
-            .map_err(io::Error::other)?
+            .map_err(io::Error::other)??;
+        self.tasks.spawn_detached(idle::evict_idle(
+            Arc::downgrade(&session),
+            Arc::downgrade(&self.slot),
+            session.activity.clone(),
+        ));
+        Ok(session)
     }
 
     fn packet_mtu(&self) -> usize {
@@ -147,21 +163,27 @@ impl Tsubasa {
         .to_string()
     }
 
-    async fn session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Session>> {
+    async fn session(&self, cx: &DialCx<'_>) -> io::Result<Lease> {
         if self.egress.is_via() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "tsubasa does not support dialer-proxy",
             ));
         }
-        self.slot
-            .offer(
-                cx,
-                Session::usable,
-                async |cx| self.start(cx).await,
-                |s| s.stop(),
-            )
-            .await
+        loop {
+            let session = self
+                .slot
+                .offer(
+                    cx,
+                    Session::usable,
+                    async |cx| self.start(cx).await,
+                    |s| s.stop(),
+                )
+                .await?;
+            if let Some(lease) = Lease::acquire(session) {
+                return Ok(lease);
+            }
+        }
     }
 }
 
@@ -176,7 +198,7 @@ impl Outbound for Tsubasa {
         if self.opts.streams_tcp && session.client.capabilities().streams {
             return Ok(Box::new(stream::TsubasaStream::open(session, dst)?));
         }
-        packet::connect(session, cx, dst, self.inner, self.packet_mtu()).await
+        packet::connect(session, cx, dst, &self.inner, self.packet_mtu()).await
     }
 
     async fn associate(
@@ -194,11 +216,11 @@ impl Outbound for Tsubasa {
         if self.opts.streams_udp && session.client.capabilities().datagrams {
             return Ok(Arc::new(udp::TsubasaUdpSession::open(session, dst)?));
         }
-        packet::associate(session, cx, dst, self.inner, self.packet_mtu()).await
+        packet::associate(session, cx, dst, &self.inner, self.packet_mtu()).await
     }
 
     fn multi_destination_udp(&self) -> bool {
-        !self.opts.streams_udp || self.opts.transport == "tcp"
+        true
     }
 
     fn reset_sessions(&self) {
@@ -228,22 +250,25 @@ fn build_with(
 ) -> Result<Tsubasa, BuildError> {
     let egress = Egress::new(&def.name, &def.common);
     let inner = if opts.tun_addr.is_empty() {
-        Ipv4Addr::new(10, 9, 0, 2)
+        vec![Ipv4Addr::new(10, 9, 0, 2).into()]
     } else {
-        let host = opts
-            .tun_addr
-            .split_once('/')
-            .map_or(opts.tun_addr.as_str(), |(host, _)| host);
-        host.parse()
-            .map_err(|_| BuildError::invalid("tsubasa tun-addr must be IPv4"))?
+        opts.tun_addr.clone()
     };
+    let mut seen = HashSet::new();
+    let mut ports = vec![opts.port];
+    ports.extend(crate::util::parse_ports(&opts.ports)?);
+    if ports.contains(&0) {
+        return Err(BuildError::invalid("tsubasa ports must be nonzero"));
+    }
+    ports.retain(|port| seen.insert(*port));
     Ok(Tsubasa {
         info: egress.info(OutboundKind::Tsubasa, &opts.server, opts.port, opts.udp),
         egress,
         opts: opts.clone(),
         inner,
+        ports,
         tasks: ctx.tasks.clone(),
-        slot: SessionSlot::default(),
+        slot: Arc::default(),
         library,
     })
 }

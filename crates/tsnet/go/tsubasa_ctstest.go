@@ -28,10 +28,11 @@ import (
 const testTsubasaPassword = "concord loopback test"
 
 type tsubasaFixture struct {
-	relay string
-	tcp   string
-	udp   string
-	close func()
+	relay  string
+	tcp    string
+	udp    string
+	udpAlt string
+	close  func()
 }
 
 func testTsubasaAddr() (net.IP, error) {
@@ -48,7 +49,7 @@ func testTsubasaAddr() (net.IP, error) {
 	return nil, errors.New("the relay fixture needs a local IPv4 address outside 127.0.0.0/8")
 }
 
-func startTsubasaFixture(look string) (*tsubasaFixture, error) {
+func startTsubasaFixture(look string, legacy bool) (*tsubasaFixture, error) {
 	ip, err := testTsubasaAddr()
 	if err != nil {
 		return nil, err
@@ -62,16 +63,26 @@ func startTsubasaFixture(look string) (*tsubasaFixture, error) {
 		listener.Close()
 		return nil, err
 	}
+	udpAlt, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+	if err != nil {
+		listener.Close()
+		udp.Close()
+		return nil, err
+	}
 	wire, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		listener.Close()
 		udp.Close()
+		udpAlt.Close()
 		return nil, err
 	}
 	cfg := relay.Config{PSK: tsubasaPSK(testTsubasaPassword), Streams: true, MaxWire: 1452,
 		FEC: relay.FECConfig{Enabled: true, HARQ: true}, Obfs: look == "", Look: look}
 	if cfg.Obfs {
 		cfg.ObfsPrefix = "tls"
+	}
+	if legacy {
+		cfg.Dial = (&net.Dialer{}).DialContext
 	}
 	server := relay.NewServer(wire, udp.LocalAddr().(*net.UDPAddr), cfg)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -91,20 +102,23 @@ func startTsubasaFixture(look string) (*tsubasaFixture, error) {
 			})
 		}
 	})
-	wg.Go(func() {
-		buf := make([]byte, 65535)
-		for {
-			n, from, err := udp.ReadFromUDP(buf)
-			if err != nil {
-				return
+	for _, dst := range []*net.UDPConn{udp, udpAlt} {
+		wg.Go(func() {
+			buf := make([]byte, 65535)
+			for {
+				n, from, err := dst.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				_, _ = dst.WriteToUDP(buf[:n], from)
 			}
-			_, _ = udp.WriteToUDP(buf[:n], from)
-		}
-	})
-	return &tsubasaFixture{wire.LocalAddr().String(), listener.Addr().String(), udp.LocalAddr().String(), func() {
+		})
+	}
+	return &tsubasaFixture{wire.LocalAddr().String(), listener.Addr().String(), udp.LocalAddr().String(), udpAlt.LocalAddr().String(), func() {
 		cancel()
 		_ = listener.Close()
 		_ = udp.Close()
+		_ = udpAlt.Close()
 		_ = wire.Close()
 		wg.Wait()
 	}}, nil
@@ -128,16 +142,16 @@ func startTestTsubasaClient(f *tsubasaFixture, look string) (*tsubasaClient, err
 }
 
 //export ctbt_server_start
-func ctbt_server_start(quic C.int32_t, out *C.char, length *C.size_t) C.int64_t {
+func ctbt_server_start(mode C.int32_t, out *C.char, length *C.size_t) C.int64_t {
 	look := ""
-	if quic != 0 {
+	if mode == 1 {
 		look = "quic"
 	}
-	f, err := startTsubasaFixture(look)
+	f, err := startTsubasaFixture(look, mode == 2)
 	if err != nil {
 		return refuse(err.Error(), out, length)
 	}
-	_ = refuse(strings.Join([]string{f.relay, f.tcp, f.udp}, " "), out, length)
+	_ = refuse(strings.Join([]string{f.relay, f.tcp, f.udp, f.udpAlt}, " "), out, length)
 	id := ctbNext.Add(1)
 	ctbHandles.Store(id, f)
 	return C.int64_t(id)

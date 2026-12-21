@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 use super::{ConfigError, Fields, R, TsubasaOpts, server_port};
 
@@ -11,6 +11,7 @@ pub(super) fn parse_tsubasa(f: &mut Fields<'_>) -> R<TsubasaOpts> {
     let opts = TsubasaOpts {
         server,
         port,
+        ports: f.string("ports")?,
         password: f.req_string("password")?,
         transport: f.opt_string("transport")?.unwrap_or_else(|| "udp".into()),
         obfs: f.boolean("obfs")?,
@@ -38,7 +39,7 @@ pub(super) fn parse_tsubasa(f: &mut Fields<'_>) -> R<TsubasaOpts> {
         streams_tcp: f.opt_bool("streams-tcp")?.unwrap_or(true),
         streams_udp: f.opt_bool("streams-udp")?.unwrap_or(true),
         udp: f.opt_bool("udp")?.unwrap_or(true),
-        tun_addr: f.string("tun-addr")?,
+        tun_addr: inner_addresses(&f.string("tun-addr")?)?,
         via: f.string("via")?,
     };
     validate(&opts)?;
@@ -86,17 +87,37 @@ fn validate(o: &TsubasaOpts) -> Result<(), ConfigError> {
             .is_ok_and(|target| (0.0..1.0).contains(&target))
     {
         "'fec-target': expected a value in [0, 1)"
-    } else if !o.tun_addr.is_empty() && !valid_inner(&o.tun_addr) {
-        "'tun-addr': expected an IPv4 address or CIDR"
     } else {
         return Ok(());
     };
     Err(ConfigError::new(invalid))
 }
 
-fn valid_inner(addr: &str) -> bool {
-    let (ip, prefix) = addr.split_once('/').unwrap_or((addr, "32"));
-    ip.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|n| n <= 32)
+fn inner_addresses(text: &str) -> Result<Vec<IpAddr>, ConfigError> {
+    let invalid = || {
+        ConfigError::new(
+            "'tun-addr': expected one address per IP family, with optional CIDR prefixes",
+        )
+    };
+    let mut addrs: Vec<IpAddr> = Vec::new();
+    for addr in text
+        .split(',')
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+    {
+        let (host, prefix) = addr
+            .split_once('/')
+            .map_or((addr, None), |(host, prefix)| (host, Some(prefix)));
+        let ip: IpAddr = host.parse().map_err(|_| invalid())?;
+        let bits = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix.is_some_and(|p| p.parse::<u8>().map_or(true, |n| n > bits))
+            || addrs.iter().any(|addr| addr.is_ipv4() == ip.is_ipv4())
+        {
+            return Err(invalid());
+        }
+        addrs.push(ip);
+    }
+    Ok(addrs)
 }
 
 #[cfg(test)]
@@ -121,6 +142,8 @@ mod tests {
             json!({"paths": 17}),
             json!({"fec-target": "NaN"}),
             json!({"fec-target": 1}),
+            json!({"tun-addr": "10.9.0.2/24,10.9.0.3/24"}),
+            json!({"tun-addr": "fd09::2/129"}),
         ] {
             let mut node = json!({"type": "tsubasa", "name": "test", "server": "example.com", "port": 443, "password": "test"});
             let node = node.as_object_mut().unwrap();

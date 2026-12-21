@@ -884,10 +884,15 @@ HTTP/3 connections are closed with a CONNECTION_CLOSE.
 ### Experimental tsubasa (`type: tsubasa`)
 
 The outbound uses tsubasa v1.300.7 (`f235b014`) and accepts yamabiko's `tsubasa://` links. For a
-carried session, `server` and `port` identify the first relay, `via` supplies the
+carried session, `server` and `port` identify the first relay, and `ports` can list
+additional ports and ranges to try at startup. `via` supplies the
 chain's password, and `password` authenticates the end-to-end session. TCP and UDP
-use native relay capabilities when enabled and announced. The IPv4 packet
-fallback uses `tun-addr`, with `10.9.0.2/24` as the default. The outbound rejects
+use native relay capabilities when enabled and announced. Supporting peers
+share one UDP socket across destinations and fragment datagrams up to 4096 bytes.
+Legacy peers use a stream per destination and retain their carrier-sized datagram
+limit. The packet fallback takes one address per family in `tun-addr`, with
+`10.9.0.2/24` as the default. The core releases a carrier 60 seconds after its
+last flow closes. The outbound rejects
 `dialer-proxy` and Fake TCP modes. Fake TCP opens raw sockets without a socket
 preparation callback in this release.
 

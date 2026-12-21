@@ -156,15 +156,19 @@ fn decode_tsubasa(line: &str, names: &mut HashMap<String, u32>) -> Option<Map> {
     for (key, value) in link.query {
         match key.as_str() {
             "obfs" => {
-                let prefix = value.to_ascii_lowercase();
-                map.insert(
-                    "obfs".into(),
-                    json!(!matches!(prefix.as_str(), "" | "none")),
-                );
-                insert_text(&mut map, "obfs-prefix", &prefix);
+                let prefix = match value.to_ascii_lowercase().as_str() {
+                    "tls" => Some("tls"),
+                    "plain" | "true" | "1" => Some("none"),
+                    "" | "none" | "false" | "0" => None,
+                    _ => return None,
+                };
+                map.insert("obfs".into(), json!(prefix.is_some()));
+                if let Some(prefix) = prefix {
+                    insert_text(&mut map, "obfs-prefix", prefix);
+                }
             }
             "transport" | "look" => insert_text(&mut map, &key, &value.to_ascii_lowercase()),
-            "sni" | "via" | "max-rate" | "hop" | "window" | "tun-addr" => {
+            "sni" | "via" | "max-rate" | "hop" | "window" | "tun-addr" | "ports" => {
                 insert_text(&mut map, &key, &value);
             }
             "fec" | "cc" | "streams-tcp" | "streams-udp" => {

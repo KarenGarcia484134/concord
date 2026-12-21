@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 14
+#define CTS_ABI_VERSION 15
 
 #define CTS_CONTROL_OK 0
 #define CTS_CONTROL_FAILED 1
@@ -140,6 +140,7 @@ static inline void *cts_calloc(size_t count, size_t size) {
 
 /* conn_status, conn_read and conn_write results below zero. */
 #define CTS_IO_AGAIN -1
+#define CTS_IO_TOO_LARGE -4
 #define CTS_IO_FAILED -2
 #define CTS_IO_CLOSED -3
 /* conn_open flags. */
@@ -275,7 +276,7 @@ typedef struct {
     int64_t (*stream_rx)(void *, int64_t, const uint8_t *, size_t);
     void (*stream_rx_end)(void *, int64_t, const char *, size_t);
     void (*stream_tx_ready)(void *, int64_t);
-    void (*udp_rx)(void *, int64_t, const uint8_t *, size_t);
+    void (*udp_rx)(void *, int64_t, const char *, size_t, const uint8_t *, size_t);
     void (*udp_rx_end)(void *, int64_t, const char *, size_t);
     void (*pkt_rx)(void *, const uint8_t *, size_t);
 } ctb_callbacks;
@@ -293,7 +294,7 @@ int32_t ctb_stream_close_write(int64_t);
 void ctb_stream_rx_ready(int64_t);
 void ctb_stream_close(int64_t);
 int64_t ctb_udp_open(int64_t, char *, size_t, int64_t, char *, size_t *);
-int32_t ctb_udp_send(int64_t, uint8_t *, size_t);
+int32_t ctb_udp_send(int64_t, char *, size_t, uint8_t *, size_t);
 void ctb_udp_close(int64_t);
 int32_t ctb_pkt_tx(int64_t, uint8_t *, size_t);
 
@@ -314,8 +315,9 @@ static inline void ctb_rx_end(const ctb_callbacks *cb, int64_t id, const char *e
 static inline void ctb_tx_ready(const ctb_callbacks *cb, int64_t id) {
     cb->stream_tx_ready(cb->user, id);
 }
-static inline void ctb_datagram(const ctb_callbacks *cb, int64_t id, const uint8_t *buf, size_t len) {
-    cb->udp_rx(cb->user, id, buf, len);
+static inline void ctb_datagram(const ctb_callbacks *cb, int64_t id, const char *addr, size_t addr_len,
+                                const uint8_t *buf, size_t len) {
+    cb->udp_rx(cb->user, id, addr, addr_len, buf, len);
 }
 static inline void ctb_datagram_end(const ctb_callbacks *cb, int64_t id, const char *err, size_t len) {
     cb->udp_rx_end(cb->user, id, err, len);

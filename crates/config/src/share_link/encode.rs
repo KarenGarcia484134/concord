@@ -129,13 +129,17 @@ fn tsubasa(f: Fields<'_>) -> String {
         "streams-tcp",
         "streams-udp",
         "tun-addr",
+        "ports",
     ] {
         set_if(&mut query, key, f.str(key));
     }
     if f.flag("obfs") {
-        set(&mut query, "obfs", "tls");
-    } else if f.str("obfs-prefix") == "none" {
-        set(&mut query, "obfs", "none");
+        let value = if f.str("obfs-prefix") == "tls" {
+            "tls"
+        } else {
+            "plain"
+        };
+        set(&mut query, "obfs", value);
     }
     share_url(
         "tsubasa",

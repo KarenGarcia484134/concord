@@ -204,8 +204,9 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `proxy::snell::v6_profile::label::*` | Snell v6 profile PRF labels 0–39, including aliases for salt and first chunk cap; mihomo Alpha `3c0d10a5` `transport/snell/v6_profile.go:22-62`. |
 | `mesh::remembered::NAME_LIMIT` | The longest DNS name as text, 253 characters: 255 octets on the wire less the first length octet and the root label (RFC 1035 §2.3.4) |
 | `easytier-abi::*` | Concord's own wire format with its EasyTier library: the ABI version compared when the library loads, and the result codes, open kinds, directions, lookup kinds, event kinds and log levels both sides build from `crates/easytier-abi/src/lib.rs` |
-| `tsnet::ABI_VERSION` | Concord's own wire format with its Go library: CTS_ABI_VERSION 14 (`crates/tsnet/go/cts.h:8`), compared when the library loads |
+| `tsnet::ABI_VERSION` | Concord's own wire format with its Go library: CTS_ABI_VERSION 15 (`crates/tsnet/go/cts.h:8`), compared when the library loads |
 | `tsnet::EVENT_STATE`, `tsnet::EVENT_LOGIN`, `tsnet::EVENT_ADDRS`, `tsnet::EVENT_LOG`, `tsnet::EVENT_ERROR`, `tsnet::EVENT_DEBUG`, `tsnet::EVENT_FAILED`, `tsnet::EVENT_NETMAP` | Event kinds the Go library reports, CTS_EVENT_* 1–8 (`crates/tsnet/go/cts.h:127-139`) |
+| `tsnet::tsubasa::IO_TOO_LARGE` | CTS_IO_TOO_LARGE (-4) reports an oversized UDP payload over the C ABI (`crates/tsnet/go/cts.h:143`). |
 | `tsnet::IO_AGAIN`, `tsnet::IO_FAILED`, `tsnet::IO_CLOSED`, `tsnet::IO_READ`, `tsnet::IO_WRITE` | Results of the library's connection calls and the directions `cts_conn_ready` wakes, CTS_IO_* (`crates/tsnet/go/cts.h:142-153`) |
 | `tsnet::CONN_DATAGRAM`, `tsnet::CONN_TAILNET` | Flags of the library's `conn_open`, CTS_CONN_* (`crates/tsnet/go/cts.h:146-147`) |
 | `common::mesh::PEERAPI_PORT` | `tsnet::PEERAPI_PORT`, which `crates/mesh` asserts it equals, for the layers that do not depend on `tsnet` |

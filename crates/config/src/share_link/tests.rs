@@ -783,7 +783,7 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
 fn tsubasa_links_round_trip_yamabiko_fields() {
     let links = [
         "tsubasa://a%3Ab%40c@[2001:db8::2]:8443?obfs=tls&transport=tcp&sni=example.com&fec=false&mtu=1300&streams-tcp=false#Tokyo%20TCP",
-        "tsubasa://a:b@example.com:443?look=quic&sni=example.com&via=chain%20password&paths=2&max-rate=30M&hop=5m&cc=true&window=auto&streams-udp=false&tun-addr=10.9.0.9/24#Tokyo",
+        "tsubasa://a:b@example.com:443?look=quic&sni=example.com&via=chain%20password&paths=2&max-rate=30M&hop=5m&cc=true&window=auto&streams-udp=false&tun-addr=10.9.0.9/24,fd09::2/64&ports=443,8443-8445#Tokyo",
     ];
     for link in links {
         let decoded = super::decode_link(link);
@@ -798,5 +798,37 @@ fn tsubasa_links_round_trip_yamabiko_fields() {
         ));
         let encoded = super::encode_link(node);
         assert_eq!(super::decode_link(&encoded), decoded, "{encoded}");
+    }
+}
+
+#[test]
+fn tsubasa_share_links_normalize_obfs_prefixes() {
+    for (input, prefix, encoded_value) in [
+        ("tls", Some("tls"), Some("tls")),
+        ("plain", Some("none"), Some("plain")),
+        ("true", Some("none"), Some("plain")),
+        ("1", Some("none"), Some("plain")),
+        ("none", None, None),
+        ("false", None, None),
+        ("0", None, None),
+    ] {
+        let decoded = super::decode_link(&format!("tsubasa://key@example.com:443?obfs={input}"));
+        let [node] = decoded.as_slice() else {
+            panic!("expected one tsubasa node")
+        };
+        assert_eq!(node["obfs"], prefix.is_some());
+        assert_eq!(node.get("obfs-prefix").and_then(Value::as_str), prefix);
+        let encoded = super::encode_link(node);
+        if let Some(value) = encoded_value {
+            assert!(encoded.contains(&format!("obfs={value}")), "{encoded}");
+        } else {
+            assert!(!encoded.contains("obfs="), "{encoded}");
+        }
+        assert_eq!(
+            super::decode_link(&encoded)[0]
+                .get("obfs-prefix")
+                .and_then(Value::as_str),
+            prefix
+        );
     }
 }

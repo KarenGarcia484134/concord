@@ -34,6 +34,9 @@ pub(crate) fn stub_symbol(name: &str) -> Result<*const c_void, LoadError> {
     extern "C" fn send(_: i64, _: *const u8, _: usize) -> i32 {
         IO_CLOSED as i32
     }
+    extern "C" fn send_to(_: i64, _: *const c_char, _: usize, _: *const u8, _: usize) -> i32 {
+        IO_CLOSED as i32
+    }
     Ok(match name {
         "ctb_start" => start as *const c_void,
         "ctb_capabilities" | "ctb_alive" | "ctb_stream_close_write" => status as *const c_void,
@@ -42,7 +45,8 @@ pub(crate) fn stub_symbol(name: &str) -> Result<*const c_void, LoadError> {
         }
         "ctb_stream_open" | "ctb_udp_open" => open as *const c_void,
         "ctb_stream_write" => write as *const c_void,
-        "ctb_udp_send" | "ctb_pkt_tx" => send as *const c_void,
+        "ctb_udp_send" => send_to as *const c_void,
+        "ctb_pkt_tx" => send as *const c_void,
         _ => {
             return Err(LoadError::Symbol {
                 name: crate::LIBRARY_NAME.into(),

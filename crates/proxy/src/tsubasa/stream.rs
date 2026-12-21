@@ -1,20 +1,19 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use concord_common::{Address, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::Session;
+use super::Lease;
 
 pub(super) struct TsubasaStream {
     inner: concord_tsnet::tsubasa::TsubasaStream,
-    _session: Arc<Session>,
+    _session: Lease,
 }
 
 impl TsubasaStream {
-    pub(super) fn open(session: Arc<Session>, dst: &Address) -> io::Result<Self> {
+    pub(super) fn open(session: Lease, dst: &Address) -> io::Result<Self> {
         let inner = session.client.open_stream(&dst.to_string())?;
         Ok(Self {
             inner,

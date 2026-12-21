@@ -13,6 +13,9 @@ import (
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
+// Keep the FFI queue below the relay's own stream buffer while writes are in flight.
+const streamTxCap = 256 * 1024
+
 type tsubasaStream struct {
 	client *tsubasaClient
 	id     int64
@@ -22,8 +25,8 @@ type tsubasaStream struct {
 	txWake chan struct{}
 
 	mu       sync.Mutex
-	tx       []byte
-	busy     bool
+	tx       [][]byte
+	queued   int
 	waiting  bool
 	finish   bool
 	finished bool
@@ -80,12 +83,23 @@ func (s *tsubasaStream) txPump() {
 		select {
 		case <-s.done:
 			return
-		case <-s.txWake:
+		default:
 		}
 		s.mu.Lock()
-		p := s.tx
-		finish := s.finish && len(p) == 0
+		finish := s.finish && s.queued == 0
+		var p []byte
+		if len(s.tx) != 0 {
+			p = s.tx[0]
+		}
 		s.mu.Unlock()
+		if len(p) == 0 && !finish {
+			select {
+			case <-s.done:
+				return
+			case <-s.txWake:
+			}
+			continue
+		}
 		var err error
 		if finish {
 			err = s.conn.(interface{ CloseWrite() error }).CloseWrite()
@@ -97,9 +111,18 @@ func (s *tsubasaStream) txPump() {
 			}
 		}
 		s.mu.Lock()
-		s.tx = nil
-		s.busy, s.finished, s.writeErr = false, finish, err
-		more := s.finish && !finish && err == nil
+		if len(p) != 0 {
+			s.queued -= len(p)
+			s.tx[0] = nil
+			s.tx = s.tx[1:]
+			if len(s.tx) == 0 {
+				s.tx = s.tx[:0]
+			}
+		}
+		if err != nil {
+			s.tx, s.queued = nil, 0
+		}
+		s.finished, s.writeErr = finish, err
 		waiting := s.waiting
 		s.waiting = false
 		s.mu.Unlock()
@@ -108,9 +131,6 @@ func (s *tsubasaStream) txPump() {
 		}
 		if finish || err != nil {
 			return
-		}
-		if more {
-			ctbSignal(s.txWake)
 		}
 	}
 }
@@ -133,18 +153,23 @@ func (s *tsubasaStream) write(p []byte) int64 {
 	if status := s.writeStatus(); status != 0 {
 		return status
 	}
-	if s.busy {
-		s.waiting = true
-		return C.CTS_IO_AGAIN
-	}
 	if len(p) == 0 {
+		if s.queued != 0 {
+			s.waiting = true
+			return C.CTS_IO_AGAIN
+		}
 		return 0
 	}
 	if s.finish {
 		return C.CTS_IO_CLOSED
 	}
-	p = p[:min(len(p), 32*1024)]
-	s.tx, s.busy = append([]byte(nil), p...), true
+	if s.queued >= streamTxCap {
+		s.waiting = true
+		return C.CTS_IO_AGAIN
+	}
+	p = p[:min(len(p), streamTxCap-s.queued)]
+	s.tx = append(s.tx, append([]byte(nil), p...))
+	s.queued += len(p)
 	ctbSignal(s.txWake)
 	return int64(len(p))
 }
@@ -160,7 +185,7 @@ func (s *tsubasaStream) closeWrite() int32 {
 	}
 	if !s.finish {
 		s.finish = true
-		if !s.busy {
+		if s.queued == 0 {
 			ctbSignal(s.txWake)
 		}
 	}
@@ -226,13 +251,14 @@ func ctb_stream_close(h C.int64_t) {
 
 type tsubasaUDP struct {
 	client *tsubasaClient
-	flow   relay.DatagramFlow
+	read   func() (string, []byte, error)
+	send   func(string, []byte) error
 }
 
 func (u *tsubasaUDP) rx(id C.int64_t) {
 	defer u.client.workers.Done()
 	for {
-		p, err := u.flow.ReadDatagram()
+		addr, p, err := u.read()
 		if err != nil {
 			text := ctbEndText(err)
 			u.client.callback(func(cb *C.ctb_callbacks) {
@@ -240,7 +266,9 @@ func (u *tsubasaUDP) rx(id C.int64_t) {
 			})
 			return
 		}
-		u.client.callback(func(cb *C.ctb_callbacks) { C.ctb_datagram(cb, id, ctbBytes(p), C.size_t(len(p))) })
+		u.client.callback(func(cb *C.ctb_callbacks) {
+			C.ctb_datagram(cb, id, ctbText(addr), C.size_t(len(addr)), ctbBytes(p), C.size_t(len(p)))
+		})
 	}
 }
 
@@ -255,28 +283,44 @@ func ctb_udp_open(h C.int64_t, addr *C.char, length C.size_t, id C.int64_t, why 
 	if c.ctx.Err() != nil {
 		return refuse("tsubasa: client stopped", why, whyLen)
 	}
-	flow, err := c.native.OpenUDP(C.GoStringN(addr, C.int(length)))
-	if err != nil {
-		return refuse(err.Error(), why, whyLen)
+	target := C.GoStringN(addr, C.int(length))
+	u := &tsubasaUDP{client: c}
+	var closeFlow func() error
+	if target == "*" {
+		flow, err := c.native.OpenUDPFullCone()
+		if err != nil {
+			return refuse(err.Error(), why, whyLen)
+		}
+		u.read, u.send, closeFlow = flow.ReadFrom, flow.SendTo, flow.Close
+	} else {
+		flow, err := c.native.OpenUDP(target)
+		if err != nil {
+			return refuse(err.Error(), why, whyLen)
+		}
+		u.read = func() (string, []byte, error) {
+			p, err := flow.ReadDatagram()
+			return target, p, err
+		}
+		u.send = func(_ string, p []byte) error { return flow.SendDatagram(p) }
+		closeFlow = flow.Close
 	}
-	u := &tsubasaUDP{c, flow}
 	handle := ctbNext.Add(1)
 	ctbHandles.Store(handle, u)
-	c.children[handle] = func() { _ = flow.Close() }
+	c.children[handle] = func() { _ = closeFlow() }
 	c.workers.Add(1)
 	go u.rx(id)
 	return C.int64_t(handle)
 }
 
 //export ctb_udp_send
-func ctb_udp_send(h C.int64_t, buf *C.uint8_t, length C.size_t) C.int32_t {
+func ctb_udp_send(h C.int64_t, addr *C.char, addrLen C.size_t, buf *C.uint8_t, length C.size_t) C.int32_t {
 	u := ctbGet[*tsubasaUDP](h)
 	if u == nil {
 		return C.CTS_IO_CLOSED
 	}
-	if err := u.flow.SendDatagram(unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(length))); err != nil {
+	if err := u.send(C.GoStringN(addr, C.int(addrLen)), unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(length))); err != nil {
 		if errors.Is(err, relay.ErrDatagramTooLarge) {
-			return 0
+			return C.CTS_IO_TOO_LARGE
 		}
 		if errors.Is(err, net.ErrClosed) {
 			return C.CTS_IO_CLOSED

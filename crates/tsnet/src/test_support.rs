@@ -277,7 +277,7 @@ impl Library {
 
 pub struct TsubasaFixture {
     pub server: std::net::SocketAddr,
-    pub targets: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    pub targets: Option<[std::net::SocketAddr; 3]>,
     handle: i64,
     stop: unsafe extern "C" fn(i64),
 }
@@ -285,6 +285,10 @@ pub struct TsubasaFixture {
 impl TsubasaFixture {
     pub fn start(lib: &'static Library, quic: bool) -> io::Result<Self> {
         Self::start_mode(lib, b"ctbt_server_start", i32::from(quic))
+    }
+
+    pub fn start_legacy(lib: &'static Library) -> io::Result<Self> {
+        Self::start_mode(lib, b"ctbt_server_start", 2)
     }
 
     pub fn start_packet_server(lib: &'static Library, upstream_port: u16) -> io::Result<Self> {
@@ -319,11 +323,15 @@ impl TsubasaFixture {
             .next()
             .expect("relay address")
             .expect("valid relay address");
-        let targets = addrs.next().zip(addrs.next()).map(|(tcp, udp)| {
-            (
+        let targets = addrs.next().map(|tcp| {
+            [
                 tcp.expect("valid TCP target"),
-                udp.expect("valid UDP target"),
-            )
+                addrs.next().expect("UDP target").expect("valid UDP target"),
+                addrs
+                    .next()
+                    .expect("second UDP target")
+                    .expect("valid second UDP target"),
+            ]
         });
         Ok(Self {
             server,

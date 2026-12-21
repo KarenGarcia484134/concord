@@ -1,6 +1,6 @@
 use std::future::poll_fn;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 use concord_common::{
@@ -15,7 +15,7 @@ use crate::stack::{
     Congestion, IpStream, SessionTunnel, Stack, StackConfig, StackDriver, StackSend, StackSession,
 };
 
-use super::Session;
+use super::{Lease, Session};
 
 pub(super) struct Host {
     pub(super) sockets: Arc<dyn SocketFactory>,
@@ -57,11 +57,11 @@ pub(super) struct PacketStack {
 }
 
 impl Session {
-    fn packet_stack(&self, addr: Ipv4Addr, mtu: usize) -> io::Result<&PacketStack> {
+    fn packet_stack(&self, addrs: &[IpAddr], mtu: usize) -> io::Result<&PacketStack> {
         let stack = self.stack.get_or_init(|| {
             let wired = Stack::start_within(
                 &StackConfig {
-                    addrs: vec![addr.into()],
+                    addrs: addrs.to_vec(),
                     mtu,
                     gso: false,
                 },
@@ -100,14 +100,22 @@ impl Session {
     }
 }
 
+fn version(addrs: &[IpAddr]) -> IpVersion {
+    match addrs {
+        [IpAddr::V4(_)] => IpVersion::Ipv4,
+        [IpAddr::V6(_)] => IpVersion::Ipv6,
+        _ => IpVersion::Dual,
+    }
+}
+
 pub(super) async fn connect(
-    session: Arc<Session>,
+    session: Lease,
     cx: &DialCx<'_>,
     dst: &Address,
-    inner: Ipv4Addr,
+    inner: &[IpAddr],
     mtu: usize,
 ) -> io::Result<BoxStream> {
-    let ip = candidates(cx, dst, IpVersion::Ipv4).await?.first();
+    let ip = candidates(cx, dst, version(inner)).await?.first();
     let stack = &session.packet_stack(inner, mtu)?.stack;
     let mut conn = stack.connect_tcp(SocketAddr::new(ip, dst.port()), Congestion::default())?;
     let established = poll_fn(|cx| conn.poll_established(cx));
@@ -118,24 +126,26 @@ pub(super) async fn connect(
     } else {
         established.await?;
     }
-    Ok(Box::new(IpStream::new(conn, session)))
+    Ok(Box::new(IpStream::new(conn, Arc::new(session))))
 }
 
 struct PacketTunnel {
-    session: Arc<Session>,
+    session: Lease,
     resolver: Arc<dyn HostResolver>,
     initiator: Initiator,
+    version: IpVersion,
 }
 
 impl SessionTunnel for PacketTunnel {
     fn resolve(&self, host: String) -> impl Future<Output = io::Result<IpAddr>> + Send + 'static {
         let resolver = self.resolver.clone();
         let initiator = self.initiator;
+        let version = self.version;
         async move {
             resolver
-                .lookup(&host, IpVersion::Ipv4, initiator)
+                .lookup(&host, version, initiator)
                 .await?
-                .first(IpVersion::Ipv4)
+                .first(version)
                 .ok_or_else(|| CoreError::IpNotFound(host).into())
         }
     }
@@ -146,10 +156,10 @@ impl SessionTunnel for PacketTunnel {
 }
 
 pub(super) async fn associate(
-    session: Arc<Session>,
+    session: Lease,
     cx: &DialCx<'_>,
     dst: &Address,
-    inner: Ipv4Addr,
+    inner: &[IpAddr],
     mtu: usize,
 ) -> io::Result<Arc<dyn PacketSession>> {
     let port = session.packet_stack(inner, mtu)?.stack.bind_udp()?;
@@ -157,6 +167,7 @@ pub(super) async fn associate(
         session,
         resolver: cx.env.session_resolver().clone(),
         initiator: cx.initiator,
+        version: version(inner),
     };
     let udp = StackSession::new(port, tunnel);
     if let Address::Domain(host, _) = dst {

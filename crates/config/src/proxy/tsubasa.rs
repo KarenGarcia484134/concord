@@ -1,7 +1,10 @@
+use std::net::IpAddr;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TsubasaOpts {
     pub server: String,
     pub port: u16,
+    pub ports: String,
     pub password: String,
     pub transport: String,
     pub obfs: bool,
@@ -29,6 +32,6 @@ pub struct TsubasaOpts {
     pub streams_tcp: bool,
     pub streams_udp: bool,
     pub udp: bool,
-    pub tun_addr: String,
+    pub tun_addr: Vec<IpAddr>,
     pub via: String,
 }

@@ -31,7 +31,7 @@ pub use test_support::{
     test_waker, wait_wake,
 };
 
-const ABI_VERSION: i32 = 14;
+const ABI_VERSION: i32 = 15;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;

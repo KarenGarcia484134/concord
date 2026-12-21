@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
-use concord_common::RawSocket;
 use concord_common::sync::lock;
+use concord_common::{Address, RawSocket};
 
 use crate::{
     EVENT_DEBUG, EVENT_ERROR, EVENT_LOG, Event, IO_AGAIN, IO_CLOSED, Library, LoadError,
@@ -27,7 +27,6 @@ pub trait TsubasaHost: Send + Sync + 'static {
 
 type SocketCallback =
     unsafe extern "C" fn(*const c_void, i64, i32, i32, *const c_char, usize) -> i32;
-type DataCallback = unsafe extern "C" fn(*const c_void, i64, *const u8, usize);
 type EndCallback = unsafe extern "C" fn(*const c_void, i64, *const c_char, usize);
 type Open = unsafe extern "C" fn(i64, *const c_char, usize, i64, *mut c_char, *mut usize) -> i64;
 
@@ -40,7 +39,7 @@ struct Callbacks {
     stream_rx: unsafe extern "C" fn(*const c_void, i64, *const u8, usize) -> i64,
     stream_rx_end: EndCallback,
     stream_tx_ready: unsafe extern "C" fn(*const c_void, i64),
-    udp_rx: DataCallback,
+    udp_rx: unsafe extern "C" fn(*const c_void, i64, *const c_char, usize, *const u8, usize),
     udp_rx_end: EndCallback,
     pkt_rx: unsafe extern "C" fn(*const c_void, *const u8, usize),
 }
@@ -77,7 +76,7 @@ bindings! {
     stream_rx_ready: unsafe extern "C" fn(i64),
     stream_close: unsafe extern "C" fn(i64),
     udp_open: Open,
-    udp_send: unsafe extern "C" fn(i64, *const u8, usize) -> i32,
+    udp_send: unsafe extern "C" fn(i64, *const c_char, usize, *const u8, usize) -> i32,
     udp_close: unsafe extern "C" fn(i64),
     pkt_tx: unsafe extern "C" fn(i64, *const u8, usize) -> i32,
 }
@@ -89,13 +88,15 @@ pub(super) mod tests;
 pub struct TsubasaCaps {
     pub streams: bool,
     pub datagrams: bool,
+    pub udp_ex: bool,
 }
 
 const UDP_INBOX: usize = 64;
+const IO_TOO_LARGE: i64 = -4;
 
 #[derive(Default)]
 struct FlowState {
-    datagrams: VecDeque<Vec<u8>>,
+    datagrams: VecDeque<(Address, Vec<u8>)>,
     data: Option<(Vec<u8>, usize)>,
     rx_end: Option<String>,
     read_wake: Option<Waker>,
@@ -192,6 +193,7 @@ impl TsubasaClient {
         TsubasaCaps {
             streams: caps & 1 != 0,
             datagrams: caps & 2 != 0,
+            udp_ex: caps & 4 != 0,
         }
     }
 
@@ -345,15 +347,22 @@ pub struct TsubasaUdp {
 }
 
 impl TsubasaUdp {
-    pub fn send(&self, data: &[u8]) -> io::Result<()> {
+    pub fn send_to(&self, addr: &Address, data: &[u8]) -> io::Result<()> {
+        let addr = addr.to_string();
         // SAFETY: Go copies the datagram before returning.
         io_status(i64::from(unsafe {
-            (self.lib.udp_send)(self.flow.handle, data.as_ptr(), data.len())
+            (self.lib.udp_send)(
+                self.flow.handle,
+                addr.as_ptr().cast(),
+                addr.len(),
+                data.as_ptr(),
+                data.len(),
+            )
         }))?;
         Ok(())
     }
 
-    pub fn poll_recv(&self, cx: &Context<'_>) -> Poll<io::Result<Vec<u8>>> {
+    pub fn poll_recv(&self, cx: &Context<'_>) -> Poll<io::Result<(Address, Vec<u8>)>> {
         let mut state = lock(&self.flow.state);
         if let Some(data) = state.datagrams.pop_front() {
             return Poll::Ready(Ok(data));
@@ -393,6 +402,10 @@ fn io_status(status: i64) -> io::Result<usize> {
     match status {
         IO_AGAIN => Err(io::Error::from(io::ErrorKind::WouldBlock)),
         IO_CLOSED => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+        IO_TOO_LARGE => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tsubasa datagram too large",
+        )),
         n if n >= 0 => Ok(n as usize),
         _ => Err(io::Error::other("tsubasa I/O failed")),
     }
@@ -495,10 +508,21 @@ unsafe extern "C" fn stream_tx_ready(user: *const c_void, id: i64) {
     });
 }
 
-unsafe extern "C" fn udp_rx(user: *const c_void, id: i64, data: *const u8, len: usize) {
+unsafe extern "C" fn udp_rx(
+    user: *const c_void,
+    id: i64,
+    addr: *const c_char,
+    addr_len: usize,
+    data: *const u8,
+    len: usize,
+) {
     guarded((), || {
         // SAFETY: user and data are borrowed for the callback.
-        let (shared, data) = unsafe { (shared(user), bytes(data, len)) };
+        let (shared, addr, data) =
+            unsafe { (shared(user), text(addr, addr_len), bytes(data, len)) };
+        let Some(addr) = Address::parse(addr) else {
+            return;
+        };
         let Some(flow) = shared.flow(id) else { return };
         let ready = {
             let mut state = lock(&flow);
@@ -508,7 +532,7 @@ unsafe extern "C" fn udp_rx(user: *const c_void, id: i64, data: *const u8, len: 
             if state.datagrams.len() == UDP_INBOX {
                 state.datagrams.pop_front();
             }
-            state.datagrams.push_back(data.to_vec());
+            state.datagrams.push_back((addr, data.to_vec()));
             state.read_wake.take()
         };
         wake(ready);

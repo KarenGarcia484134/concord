@@ -63,7 +63,15 @@ pub fn config_schema() -> Value {
         "proxy-values".into(),
         json!({
             "ip-stack.congestion-controller": CONGESTION_CONTROLLERS,
+            "tsubasa.obfs-prefix": ["none", "tls"],
         }),
+    );
+    schema.insert(
+        "proxy-options".into(),
+        json!({"tsubasa": {
+            "ports": {"type": "string", "examples": ["443,8443-8445"]},
+            "tun-addr": {"type": "string", "examples": ["10.9.0.2/24,fd09::2/64"]},
+        }}),
     );
     schema.insert(
         "rule-types".into(),

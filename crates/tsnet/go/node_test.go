@@ -1108,8 +1108,8 @@ func TestRxRingAllocationFailureRefusesStartAndReturnsError(t *testing.T) {
 }
 
 func TestCTSSendNullZeroAndGSO(t *testing.T) {
-	if got := testABIVersion(); got != 14 {
-		t.Fatalf("cts_abi_version() = %d, want 14", got)
+	if got := testABIVersion(); got != 15 {
+		t.Fatalf("cts_abi_version() = %d, want 15", got)
 	}
 	pt := testTun()
 	defer pt.free()
