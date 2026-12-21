@@ -18,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
 	"github.com/sagernet/tailscale/tailcfg"
 )
 
@@ -161,12 +162,9 @@ func (n *node) ping(ctx context.Context, addr string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	result, err := lc.Ping(ctx, ip, tailcfg.PingDisco)
+	result, err := pingPeer(ctx, ip, lc.Ping)
 	if err != nil {
 		return nil, err
-	}
-	if result.Err != "" {
-		return nil, errors.New(result.Err)
 	}
 	return json.Marshal(pingReply{
 		LatencyMS: result.LatencySeconds * 1000,
@@ -174,6 +172,53 @@ func (n *node) ping(ctx context.Context, addr string) ([]byte, error) {
 		DERP:      result.DERPRegionCode,
 		PeerRelay: result.PeerRelay,
 	})
+}
+
+var (
+	pingDiscoTimeout = 3 * time.Second
+	pingRetryDelay   = 750 * time.Millisecond
+)
+
+// A relayed pong can arrive before hole punching completes. Keep the latest
+// working path while giving Disco a few chances to find a direct one.
+func pingPeer(ctx context.Context, ip netip.Addr, pingFn func(context.Context, netip.Addr, tailcfg.PingType) (*ipnstate.PingResult, error)) (*ipnstate.PingResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ping := func(ctx context.Context, kind tailcfg.PingType) (*ipnstate.PingResult, error) {
+		res, err := pingFn(ctx, ip, kind)
+		if err == nil && res.Err != "" {
+			return nil, errors.New(res.Err)
+		}
+		return res, err
+	}
+	var lastGood *ipnstate.PingResult
+	for attempt := range 6 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return lastGood, nil
+			case <-time.After(pingRetryDelay):
+			}
+		}
+		probe, cancel := context.WithTimeout(ctx, pingDiscoTimeout)
+		res, err := ping(probe, tailcfg.PingDisco)
+		cancel()
+		if err != nil {
+			if lastGood != nil {
+				return lastGood, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return ping(ctx, tailcfg.PingTSMP)
+		}
+		lastGood = res
+		if res.Endpoint != "" {
+			break
+		}
+	}
+	return lastGood, nil
 }
 
 func (n *node) traffic(ctx context.Context) ([]byte, error) {

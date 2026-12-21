@@ -51,8 +51,7 @@ type nodeConfig struct {
 	// ExtraRootCAs are DER certificates Concord trusts beyond the system's, as mihomo passes
 	// its custom certificates.
 	ExtraRootCAs [][]byte `json:"extra_root_cas"`
-	// Via sends the node's own TCP through Concord, which dials it through the node's
-	// dialer-proxy. Its UDP sockets stay the device's own.
+	// Via carries control TCP and the DERP fallback through the node's dialer-proxy.
 	Via bool `json:"via"`
 }
 
@@ -63,6 +62,7 @@ type node struct {
 	server *tsnet.Server
 	tun    *packetTun
 	via    *via
+	derp   *derpDialer
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -427,6 +427,9 @@ func (n *node) run() {
 	}
 	err := n.server.Start()
 	if err == nil {
+		if n.derp != nil {
+			n.watchDERP()
+		}
 		if manager, ok := n.server.Sys().DNSManager.GetOK(); ok {
 			n.attachDNSConfigHook(manager)
 		}
@@ -564,7 +567,8 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	dial := n.dial
 	var portMapDial func(context.Context, string, string) (net.Conn, error)
 	if cfg.Via {
-		dial, portMapDial = n.via.dial, n.dial
+		n.derp = newDERPDialer(n, roots)
+		dial, portMapDial = n.derp.dial, n.dial
 	}
 	n.logins = n.newLogins()
 	n.server = &tsnet.Server{
@@ -760,6 +764,9 @@ func cts_link_changed(h C.int64_t) {
 	defer n.linkMu.Unlock()
 	if n.stopping {
 		return
+	}
+	if n.derp != nil {
+		n.derp.linkChanged()
 	}
 	if !n.startReady {
 		n.pendingLinkChange = true

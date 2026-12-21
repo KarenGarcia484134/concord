@@ -215,11 +215,13 @@ fn merge_proxies(
         Some(_) => return Err(ConfigError::new("is not a list")),
     }
     for (index, via) in edits {
-        let path = [
+        let mut path = [
             "proxies".to_string(),
             index.to_string(),
-            "dialer-proxy".to_string(),
+            "dialer_proxy".to_string(),
         ];
+        apply_value(root, &path, &Edit::Delete, marks)?;
+        path[2] = "dialer-proxy".to_string();
         let edit = if via.is_null() || via == "" {
             Edit::Delete
         } else {

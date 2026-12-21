@@ -64,6 +64,7 @@ fn outbounds(root: &Map, key: &str) -> Vec<ProfileOutbound> {
                 kind: text("type"),
                 dialer_proxy: item
                     .get("dialer-proxy")
+                    .or_else(|| item.get("dialer_proxy"))
                     .and_then(Value::as_str)
                     .filter(|via| !via.is_empty())
                     .map(str::to_owned),

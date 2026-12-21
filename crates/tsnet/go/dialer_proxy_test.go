@@ -220,7 +220,7 @@ func viaNodeJSON(t *testing.T, controlURL string) string {
 	return string(raw)
 }
 
-func TestADialerProxyCarriesControlAndDERPAndTheDeviceCarriesUDP(t *testing.T) {
+func TestDirectDERPTriesTheDeviceBeforeFallingBackToTheProxy(t *testing.T) {
 	derp, direct := countingListener(t)
 	derpAddr := derp.Addr().(*net.TCPAddr)
 	control := startFakeControl(t, "tskey-auth-test")
@@ -252,13 +252,13 @@ func TestADialerProxyCarriesControlAndDERPAndTheDeviceCarriesUDP(t *testing.T) {
 	defer stopAndWatch(t, h)
 
 	deadline := time.Now().Add(30 * time.Second)
-	for !proxy.asked(controlURL.Host) || !proxy.asked(derpAddr.String()) {
+	for direct.Load() == 0 || !proxy.asked(controlURL.Host) || !proxy.asked(derpAddr.String()) {
 		if testFailedEvents() != 0 {
 			t.Fatalf("the node did not start: %s", testLastFailure())
 		}
 		if time.Now().After(deadline) {
 			proxy.mu.Lock()
-			t.Fatalf("streams asked of the dialer-proxy: %v, want control %s and DERP %s", proxy.streams, controlURL.Host, derpAddr)
+			t.Fatalf("direct DERP attempts: %d; proxy streams: %v, want control %s and DERP %s", direct.Load(), proxy.streams, controlURL.Host, derpAddr)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -270,9 +270,6 @@ func TestADialerProxyCarriesControlAndDERPAndTheDeviceCarriesUDP(t *testing.T) {
 	proxy.mu.Unlock()
 	if len(sessions) != 0 {
 		t.Errorf("UDP sessions asked of the dialer-proxy: %v", sessions)
-	}
-	if n := direct.Load(); n != 0 {
-		t.Errorf("%d connections reached DERP without the dialer-proxy", n)
 	}
 }
 
