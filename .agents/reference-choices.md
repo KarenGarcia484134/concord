@@ -22,7 +22,7 @@ commit. xtask's
 
 ## References
 
-- tsubasa v1.300.7 (`f235b014`), the relay and stream implementation used by the tsubasa outbound.
+- tsubasa v1.301.1 (`801df343`), the relay and stream implementation used by the tsubasa outbound.
   The Go FFI queues 256 KiB per stream (`crates/tsnet/go/tsubasa_stream.go`), enough for eight
   32 KiB chunks while staying below the relay's 8 MiB default stream send buffer
   (`vendor/tsubasa/internal/stream/conn.go:99-100`).

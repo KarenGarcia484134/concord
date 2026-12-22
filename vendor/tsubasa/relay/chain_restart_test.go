@@ -241,10 +241,10 @@ func TestAChainKeepsItsSegmentWhenItsClientMoves(t *testing.T) {
 	if seen != 1 {
 		t.Errorf("the service at the end saw %d source ports", seen)
 	}
-	if ups := strings.Count(midLog.String(), "tunnel up"); ups != 2 {
-		// One for each session of the client: the second is made with the
-		// session, before the client has said what it takes the place of, and
-		// let go when it has.
+	if ups := strings.Count(midLog.String(), "tunnel up"); ups < 1 || ups > 2 {
+		// One for the kept segment; the second hop made for the new session may
+		// either cancel during handshake once inPlaceOf closes it or finish
+		// before inPlaceOf arrives and then be let go.
 		t.Errorf("the relay's segment came up %d times:\n%s", ups, midLog.String())
 	}
 }

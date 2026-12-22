@@ -1249,13 +1249,13 @@ wired into `crates/tsnet/go/go.mod` via `replace` and audited by `xtask`'s `vend
   `cloudHostFallback`. UDP sockets to resolvers are opened with `Server.ListenPacketFunc` when it is set, as
   magicsock's are: that is where `crates/tsnet/go` protects a socket and binds it to the device's network.
 
-## tsubasa v1.300.7
+## tsubasa v1.301.1
 
-Go module `github.com/AFK-in-RL/tsubasa@v1.300.7` (`f235b014`), wired into `crates/tsnet/go/go.mod` via
+Go module `github.com/AFK-in-RL/tsubasa@v1.301.1` (`801df343`), wired into `crates/tsnet/go/go.mod` via
 `replace` and audited against `vendor/UPSTREAM.sha256`. The module includes its upstream tests.
 
-- `relay/relay.go`, `relay/look.go`, `relay/handshake_retry_test.go`, `relay/fec_config_test.go`: Set the retry interval,
-  retire recent provisional duplicates, and keep the FEC repair floor on thin lossless samples.
+- `relay/relay.go`, `relay/look.go`, `relay/handshake_retry_test.go`, `relay/fec_config_test.go`, `relay/chain_restart_test.go`: Set the retry interval,
+  retire recent provisional duplicates, cancel superseded handshakes promptly, and keep the FEC repair floor on thin lossless samples.
 - `link/paths.go`, `link/paths_test.go`: Hold the observed load across rate dips and settle overloaded trials early.
 - `internal/stream/conn.go`, `internal/stream/priority_test.go`: Schedule short streams from a stable stream order.
 - `crypto/crypto.go`, `relay/peers.go`, `relay/pq.go`, `relay/streams.go`, `relay/udp_ex.go`, `relay/udp_ex_test.go`, `internal/stream/datagram.go`, `internal/stream/datagram_test.go`, `internal/stream/stream.go`: Negotiate extended UDP,

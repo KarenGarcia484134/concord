@@ -883,7 +883,7 @@ HTTP/3 connections are closed with a CONNECTION_CLOSE.
 
 ### Experimental tsubasa (`type: tsubasa`)
 
-The outbound uses tsubasa v1.300.7 (`f235b014`) and accepts yamabiko's `tsubasa://` links. For a
+The outbound uses tsubasa v1.301.1 (`801df343`) and accepts yamabiko's `tsubasa://` links. For a
 carried session, `server` and `port` identify the first relay, and `ports` can list
 additional ports and ranges to try at startup. `via` supplies the
 chain's password, and `password` authenticates the end-to-end session. TCP and UDP
