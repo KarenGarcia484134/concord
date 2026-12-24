@@ -9,6 +9,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/internal/cc"
 )
 
 // Stream is one reliable, ordered byte stream of a Conn, both ways. It
@@ -37,7 +39,8 @@ type Stream struct {
 	finAcked    bool
 	fed         bool // the turn under way took bytes from it (Conn.fed)
 	peerMax     uint64
-	peerTold    bool // the peer has said how far this stream may go (fMaxData), not only where streams begin
+	peerTold    bool   // the peer has said how far this stream may go (fMaxData), not only where streams begin
+	heardAt     uint64 // sendNext when the peer last said it (sendLimit)
 	openSent    bool
 	openAcked   bool
 
@@ -49,6 +52,9 @@ type Stream struct {
 	recvNext   uint64
 	recvHigh   uint64
 	recvMax    uint64
+	// What the reader had read when this end last said how far the peer may
+	// send, and how far it reads before it says so again (queueWindowUpdates).
+	said, step uint64
 	// What the reader takes: the most it has read in one round trip, halved
 	// for each round trip since, and what it had read, and when, as the
 	// round trip now being counted began (readerPace).
@@ -66,14 +72,14 @@ type Stream struct {
 	readDeadline                     time.Time
 	deadlineTimer                    *time.Timer
 
-	dgIn      [][]byte // datagrams arrived and unread (datagram.go)
-	fragments map[uint16]*datagramAssembly
+	dgIn      [][]byte                     // datagrams arrived and unread (datagram.go)
+	fragments map[uint16]*datagramAssembly // Concord: incomplete UDPEx datagrams for this stream
 }
 
 // newStream is called with the connection's mu held.
 func newStream(c *Conn, id uint64, addr string, local bool) *Stream {
 	s := &Stream{c: c, id: id, addr: addr, local: local,
-		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow}
+		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow, step: max(c.cfg.ConnWindow/windowStep, 1)}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -132,7 +138,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			if !s.resetRecv && !s.resetSent { // a reset stream's was counted when it was reset
 				s.consumed += uint64(n)
 			}
-			if s.recvLimit() >= s.recvMax+s.window()/windowStep {
+			if s.recvLimit() >= s.recvMax+s.window()/windowStep || s.consumed >= s.said+s.step {
 				s.c.signal() // time to let the peer send more
 			}
 			return n, nil
@@ -241,17 +247,30 @@ func (s *Stream) finQueued() bool { return s.writeClosed }
 
 func (s *Stream) finOff() uint64 { return s.sendNext + uint64(s.sendQ.len()) }
 
-func (s *Stream) hasSendable(connCredit bool) bool {
+// hasSendable: left is what the connection's credit has unspent.
+func (s *Stream) hasSendable(left uint64) bool {
 	if s.resetSent || s.resetRecv {
 		return false
 	}
 	if s.local && !s.openSent {
 		return true
 	}
-	if s.sendNext < s.finOff() && s.sendNext < s.peerMax && connCredit {
+	if s.sendNext < s.finOff() && s.sendNext < s.sendLimit(left) {
 		return true
 	}
 	return s.writeClosed && !s.finSent && s.sendNext == s.finOff()
+}
+
+// sendLimit is how far the stream may be sent, left being what the
+// connection's credit has unspent: as far as the peer lets it, and since
+// the peer last said so, no more than a quarter of what the other streams
+// leave. A peer speaks of a stream as its reader reads, and of one nobody
+// reads says nothing; what was let through for it stands, as the peer
+// cannot take it back. Each such stream, opened and never read or read
+// and then paused, takes a quarter of what is left at the most, and
+// however many there are the rest are still sent to.
+func (s *Stream) sendLimit(left uint64) uint64 {
+	return min(s.peerMax, s.sendNext+left, s.heardAt+(left+s.sendNext-s.heardAt)/4)
 }
 
 // takeBytes appends the next n bytes to send to b and lets go of them: they
@@ -260,6 +279,7 @@ func (s *Stream) hasSendable(connCredit bool) bool {
 func (s *Stream) takeBytes(b []byte, n uint64) []byte {
 	b = s.sendQ.appendAt(b, 0, int(n))
 	s.sendQ.discard(int(n))
+	s.sendQ.ahead(int(n)) // the next packet takes as much
 	s.sendNext += n
 	s.unacked += n
 	if !s.fed {
@@ -320,7 +340,7 @@ func (s *Stream) window() uint64 {
 	}
 	w := 4 * s.pace
 	w += w / (windowStep - 1)
-	return min(max(w, uint64(initCwndPackets*s.c.cfg.MaxPacket())), s.c.cfg.StreamWindow)
+	return min(max(w, uint64(cc.FirstWindow*s.c.cfg.MaxPacket())), s.c.cfg.StreamWindow)
 }
 
 // readerPace counts what the reader took in the round trip just over, if
@@ -349,17 +369,28 @@ type segment struct {
 
 // keepSegment keeps a copy of data at off, in order of offset: the longest
 // copy of what starts at an offset.
-func (s *Stream) keepSegment(off uint64, data []byte) {
+func (s *Stream) keepSegment(off uint64, data []byte, spare *buffers) {
 	i := sort.Search(len(s.segs), func(i int) bool { return s.segs[i].off >= off })
 	if i < len(s.segs) && s.segs[i].off == off {
 		if len(s.segs[i].b) < len(data) {
-			s.segs[i].b = append([]byte(nil), data...)
+			s.segs[i].b = append(segmentRoom(len(data), spare), data...)
 		}
 		return
 	}
 	s.segs = append(s.segs, segment{})
 	copy(s.segs[i+1:], s.segs[i:])
-	s.segs[i] = segment{off, append([]byte(nil), data...)}
+	s.segs[i] = segment{off, append(segmentRoom(len(data), spare), data...)}
+}
+
+// wholeBuffer is how long a segment is to be given a packet's buffer: many
+// shorter ones would hold many times their length.
+const wholeBuffer = 1024
+
+func segmentRoom(n int, spare *buffers) []byte {
+	if n < wholeBuffer {
+		return nil
+	}
+	return spare.get(n)
 }
 
 // deliverLocked appends bytes that continue the stream in order.

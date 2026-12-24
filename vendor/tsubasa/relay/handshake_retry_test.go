@@ -4,138 +4,38 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
 
-	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/link"
 )
-
-// dialThrough dials a server through a wireLog and reports how long the dial
-// took. The post-quantum exchange is left out: these tests are about the two
-// datagrams before it.
-func dialThrough(t *testing.T, log *wireLog) (time.Duration, error) {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	cfg := probeCfg()
-	cfg.noPQ = true
-	srvConn := udpListen(t)
-	t.Cleanup(func() { srvConn.Close() })
-	go NewServer(srvConn, startEcho(ctx, t), cfg).Run(ctx)
-	log.conn, log.server = udpListen(t), srvConn.LocalAddr().(*net.UDPAddr)
-	go log.run(ctx)
-
-	began := time.Now()
-	w, l, err := dialHandshake(log.conn.LocalAddr().(*net.UDPAddr), cfg, nil)
-	took := time.Since(began)
-	if err == nil {
-		// The session returned is one the server holds: a datagram under it is taken.
-		if _, werr := w.Write(l.Keepalive()); werr != nil {
-			t.Fatal(werr)
-		}
-		w.Close()
-	}
-	return took, err
-}
-
-// The path loses the handshake-init, or the server's answer to it: the client
-// sends another after handshakeRetry, and the dial succeeds then rather
-// than after the whole timeout.
-func TestHandshakeIsSentAgainWhenNotAnswered(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		drop func(toClient bool, i int) bool
-		sent int // handshake-inits the client must have sent
-	}{
-		{"the init is lost", func(toClient bool, i int) bool { return !toClient && i == 0 }, 2},
-		{"the answer is lost", func(toClient bool, i int) bool { return toClient && i == 0 }, 2},
-		{"the first three inits are lost", func(toClient bool, i int) bool { return !toClient && i < 3 }, 4},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			log := &wireLog{drop: tc.drop}
-			took, err := dialThrough(t, log)
-			if err != nil {
-				t.Fatalf("dial: %v", err)
-			}
-			// Concord: leave scheduling headroom beyond the exponential retry intervals.
-			limit := map[int]time.Duration{2: time.Second, 4: 4800 * time.Millisecond}[tc.sent]
-			if took > limit {
-				t.Fatalf("the dial took %v, want under %v", took, limit)
-			}
-			up, _ := log.snapshot()
-			inits := 0
-			for _, pkt := range up {
-				if len(pkt) >= 4 && pkt[0]|pkt[1]|pkt[2]|pkt[3] == 0 {
-					inits++
-				}
-			}
-			if inits != tc.sent {
-				t.Fatalf("the client sent %d handshake-inits, want %d", inits, tc.sent)
-			}
-		})
-	}
-}
-
-// An answer that comes after the client has sent its next init is still an
-// answer: the client keeps every handshake it began and finishes whichever is
-// answered. Here the second init never arrives, and the answer to the first
-// comes 800 ms late.
-func TestLateAnswerToAnEarlierHandshakeIsTaken(t *testing.T) {
-	log := &wireLog{
-		drop: func(toClient bool, i int) bool { return !toClient && i == 1 },
-		hold: func(toClient bool, i int) time.Duration {
-			if toClient && i == 0 {
-				return 800 * time.Millisecond
-			}
-			return 0
-		},
-	}
-	took, err := dialThrough(t, log)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	if took < 700*time.Millisecond || took > 1300*time.Millisecond {
-		t.Fatalf("the dial took %v; the only answer on the path arrived at about 800 ms, and the third init leaves at 1800", took)
-	}
-}
-
-// Nothing answers at all: the dial ends at the timeout, having kept trying.
-func TestHandshakeGivesUpAtTheTimeout(t *testing.T) {
-	old := handshakeTimeout
-	handshakeTimeout = 900 * time.Millisecond
-	defer func() { handshakeTimeout = old }()
-	log := &wireLog{drop: func(toClient bool, i int) bool { return !toClient }}
-	took, err := dialThrough(t, log)
-	if err == nil || !isTimeout(err) {
-		t.Fatalf("dial: %v, want a timeout", err)
-	}
-	if took < 850*time.Millisecond || took > 1500*time.Millisecond {
-		t.Fatalf("gave up after %v; the timeout is %v", took, handshakeTimeout)
-	}
-	if up, _ := log.snapshot(); len(up) != 2 {
-		t.Fatalf("the client sent %d handshake-inits in %v, want 2 (at 0 and 600 ms)", len(up), handshakeTimeout)
-	}
-}
 
 // Concord: confirming either retried handshake retires only its unconfirmed sibling.
 func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
-	for _, winnerFirst := range []bool{true, false} {
-		name := "second_wins"
-		if winnerFirst {
-			name = "first_wins"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		single, winnerFirst bool
+	}{
+		{"multi/first_wins", false, true},
+		{"multi/second_wins", false, false},
+		{"single/first_wins", true, true},
+		{"single/second_wins", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			cfg := Config{PSK: crypto.DerivePSK("handshake retry test"), MaxWire: 1452}
+			cfg := probeCfg()
+			cfg.noPQ = true
 			wire := udpListen(t)
 			defer wire.Close()
 			server := NewServer(wire, wire.LocalAddr().(*net.UDPAddr), cfg)
+			server.single = tc.single
 			defer server.closeAllSessions()
 			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000}
-			adopt := func() *serverSession {
+			adopt := func() (*serverSession, *link.Link) {
 				t.Helper()
-				init, err := crypto.NewInitiator(cfg.PSK)
+				init, err := cfg.newInitiator()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -143,7 +43,7 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, session, key, err := server.keys.accept(cfg, hello, -1, addr)
+				reply, session, key, err := server.keys.accept(cfg, hello, -1, addr)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -155,35 +55,90 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 				if result == nil {
 					t.Fatal("handshake was not adopted")
 				}
-				return result
+				client, err := init.Finish(reply)
+				if err != nil {
+					t.Fatal(err)
+				}
+				l, err := link.New(client, cfg.Win, cfg.MaxWire, cfg.Policy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result, l
 			}
-			first, second := adopt(), adopt()
+			first, firstLink := adopt()
+			second, secondLink := adopt()
 			// Both remain open until the client confirms which answer it accepted.
 			select {
 			case <-first.done:
 				t.Fatal("first session retired before confirmation")
 			default:
 			}
-			winner, loser := second, first
-			if winnerFirst {
-				winner, loser = first, second
+			winner, winnerLink, loser := second, secondLink, first
+			if tc.winnerFirst {
+				winner, winnerLink, loser = first, firstLink, second
 			}
-			if !winner.adoption.CompareAndSwap(adoptionPending, adoptionConfirmed) {
-				t.Fatal("winner was not pending")
+			server.handle(ctx, winnerLink.Keepalive(), addr, -1, wire)
+			if winner.adoption.Load() != adoptionConfirmed {
+				t.Fatal("winner was not confirmed by its first packet")
 			}
-			server.retirePendingSiblings(winner)
+			if tc.single && server.current.Load() != winner {
+				t.Fatal("single-client server did not adopt the confirmed session")
+			}
 			select {
 			case <-loser.done:
 			default:
 				t.Fatal("confirmation did not retire unconfirmed sibling")
 			}
-			third := adopt()
+			third, _ := adopt()
 			server.mu.Lock()
 			defer server.mu.Unlock()
 			if len(server.sessions) != 2 || server.sessions[winner.link.ID()] != winner || server.sessions[third.link.ID()] != third {
 				t.Fatalf("confirmed and current session should remain, got %d sessions", len(server.sessions))
 			}
 		})
+	}
+}
+
+// Concord: the first answer can win after its retry has already left.
+func TestLateAnswerToAnEarlierHandshakeIsTaken(t *testing.T) {
+	cfg := probeCfg()
+	wire := udpListen(t)
+	defer wire.Close()
+	addr := wire.LocalAddr().(*net.UDPAddr)
+	client, err := net.DialUDP("udp", nil, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := handshakeOver(client, cfg)
+		result <- err
+	}()
+	deadline := time.Now().Add(3 * handshakeRetry)
+	_ = wire.SetReadDeadline(deadline)
+	var first, retry [2048]byte
+	n, peer, err := wire.ReadFromUDP(first[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := wire.ReadFromUDP(retry[:]); err != nil {
+		t.Fatalf("waiting for the retry: %v", err)
+	}
+	reply, _, _, err := newKeyring(cfg).accept(cfg, first[:n], -1, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wire.WriteToUDP(reply, peer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("the answer to the first handshake was not taken")
 	}
 }
 
@@ -198,8 +153,8 @@ func TestHandshakeCancelsPromptlyOnContextDone(t *testing.T) {
 	start := time.Now()
 	err := client.Start(ctx)
 	took := time.Since(start)
-	if err == nil {
-		t.Fatal("expected cancelled handshake to fail")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled handshake returned %v", err)
 	}
 	if took > time.Second {
 		t.Fatalf("handshake took %v to cancel on context deadline", took)

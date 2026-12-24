@@ -79,13 +79,15 @@ func TestFullConeKeepsThePortAcrossTargets(t *testing.T) {
 func TestUDPExFallsBackWhenPeerOmitsCapability(t *testing.T) {
 	echo := startEcho(t.Context(), t)
 	client := udpExtensionPair(t, func(cfg *Config) {
+		// Concord: advertising hop reports must not also negotiate UDPEx.
+		cfg.relays = true
 		cfg.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var dial net.Dialer
 			return dial.DialContext(ctx, network, echo.String())
 		}
 	})
-	if client.UDPExAvailable() {
-		t.Fatal("peer omitted UDPEx")
+	if !client.currentLink().PeerAnnounced(crypto.CapHops) || client.UDPExAvailable() {
+		t.Fatal("peer must announce hop reports without negotiating UDPEx")
 	}
 	if _, err := client.OpenUDPFullCone(); !errors.Is(err, ErrNoStreams) {
 		t.Fatalf("wildcard open: %v", err)

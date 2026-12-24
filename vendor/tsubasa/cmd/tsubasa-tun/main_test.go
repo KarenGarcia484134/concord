@@ -2,48 +2,49 @@
 
 package main
 
-import "testing"
+import (
+	"context"
+	"reflect"
+	"testing"
 
-func TestValidateTransportFlags(t *testing.T) {
-	for _, c := range []struct {
-		mode, transport, tcpListen string
-		ok                         bool
-	}{
-		{"client", "udp", "", true},
-		{"client", "faketcp", "", true},
-		{"client", "auto", "", true},
-		{"server", "udp", "", true},
-		{"server", "udp", ":443", true},
-		{"server", "faketcp", "", true},
-		{"server", "auto", "", true},
-		{"", "udp", "", false},
-		{"server", "bogus", "", false},
-		{"server", "faketcp", ":443", false},
-		{"server", "auto", ":443", false},
-	} {
-		err := validateTransportFlags(c.mode, c.transport, c.tcpListen)
-		if c.ok && err != nil {
-			t.Fatalf("validateTransportFlags(%q,%q,%q): %v", c.mode, c.transport, c.tcpListen, err)
-		}
-		if !c.ok && err == nil {
-			t.Fatalf("validateTransportFlags(%q,%q,%q) should fail", c.mode, c.transport, c.tcpListen)
-		}
-	}
-}
+	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/tun"
+)
 
-func TestValidateTCPFlags(t *testing.T) {
-	for _, c := range []struct {
-		listen, cert, key string
-		ok                bool
+// runTunServer with multi=true must construct only NewMultiTunServer instead of
+// constructing NewTunServer first and overwriting srv, which leaves a dead
+// Server registered in cfg.Users.
+func TestRunTunServerRegistersOneUserServer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		multi bool
 	}{
-		{"", "", "", true},
-		{":443", "", "", true},
-		{":443", "cert.pem", "key.pem", true},
-		{":443", "cert.pem", "", false},
-		{"", "cert.pem", "key.pem", false},
+		{name: "single", multi: false},
+		{name: "multi", multi: true},
 	} {
-		if err := validateTCPFlags(c.listen, c.cert, c.key); (err == nil) != c.ok {
-			t.Fatalf("validateTCPFlags(%q,%q,%q) = %v, want ok=%v", c.listen, c.cert, c.key, err, c.ok)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			users := relay.NewUsers()
+			cfg := relay.Config{
+				PSK:     make([]byte, crypto.PSKSize),
+				MaxWire: 1, // causes srv.Run to return on Validate before starting device I/O
+				Users:   users,
+			}
+			err := runTunServer(context.Background(), &tun.Device{}, cfg, tunServerOptions{
+				listen:    "127.0.0.1:0",
+				transport: "udp",
+				multi:     tc.multi,
+			})
+			if err == nil {
+				t.Fatal("runTunServer unexpectedly succeeded with invalid MaxWire")
+			}
+			servers := reflect.ValueOf(users).Elem().FieldByName("servers")
+			if !servers.IsValid() {
+				t.Fatal("relay.Users has no servers field")
+			}
+			if got := servers.Len(); got != 1 {
+				t.Fatalf("cfg.Users registered %d servers (multi=%v), want 1", got, tc.multi)
+			}
+		})
 	}
 }

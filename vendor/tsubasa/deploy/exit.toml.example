@@ -8,7 +8,12 @@
 #
 #   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 #
-# What the client must have the same as this file: the password, obfs (on at
+# What clients paste into yamabiko's panel (a tsubasa:// link, or one for each
+# client of the peers file) this prints, given the address they reach it at:
+#
+#   sudo TSUBASA_PASSWORD='…' tsubasa-tun -config /etc/tsubasa/exit.toml -link server.example
+#
+# What a client set up by hand must have the same as this file: the password, obfs (on at
 # both ends or at neither) and fec; and in its `exits`, this machine's address
 # with the port below. The yamabiko.toml that goes with this file is at its end.
 
@@ -32,6 +37,11 @@ obfs     = true            # obfuscation: the client has [obfs] enabled = true
 # the streams sent to the clients take on the wire never goes above it, and
 # what one client does not use the others may.
 # max-rate = "100M"
+
+# How far each client's streams may run ahead of what is read here, all
+# together: what one client's uploads may make this machine hold. One stream
+# has a quarter of it.
+# conn-window = "32M"
 
 # A password for each client, and the addresses it may use (peers.toml.example).
 # peers = "/etc/tsubasa/peers.toml"

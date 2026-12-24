@@ -49,7 +49,6 @@ type tsubasaConfig struct {
 	PMTU           bool     `json:"pmtu"`
 	Reorder        bool     `json:"reorder"`
 	CC             bool     `json:"cc"`
-	CCCompete      bool     `json:"cc_compete"`
 	MaxRate        string   `json:"max_rate"`
 	Hop            string   `json:"hop"`
 	Keepalive      string   `json:"keepalive"`
@@ -191,7 +190,7 @@ func (o tsubasaConfig) relayConfig(c *tsubasaClient) (relay.Config, time.Duratio
 		FEC: relay.FECConfig{Enabled: o.FEC, MaxGen: o.FECGen, MinRedundancy: o.FECMin,
 			ResidualTarget: o.FECTarget, HARQ: o.HARQ},
 		Paths: o.Paths, Calibrate: o.Calibrate, Reorder: o.Reorder,
-		CC: o.CC, CCCompete: o.CCCompete, MaxRate: rate, Hop: hop,
+		CC: o.CC, MaxRate: rate, Hop: hop,
 		Control: c.control, Logger: log.New(c, "", 0),
 	}
 	if o.Look != "" {

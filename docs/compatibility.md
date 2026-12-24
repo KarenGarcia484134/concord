@@ -883,18 +883,16 @@ HTTP/3 connections are closed with a CONNECTION_CLOSE.
 
 ### Experimental tsubasa (`type: tsubasa`)
 
-The outbound uses tsubasa v1.301.1 (`801df343`) and accepts yamabiko's `tsubasa://` links. For a
-carried session, `server` and `port` identify the first relay, and `ports` can list
-additional ports and ranges to try at startup. `via` supplies the
-chain's password, and `password` authenticates the end-to-end session. TCP and UDP
-use native relay capabilities when enabled and announced. Supporting peers
-share one UDP socket across destinations and fragment datagrams up to 4096 bytes.
-Legacy peers use a stream per destination and retain their carrier-sized datagram
-limit. The packet fallback takes one address per family in `tun-addr`, with
-`10.9.0.2/24` as the default. The core releases a carrier 60 seconds after its
-last flow closes. The outbound rejects
-`dialer-proxy` and Fake TCP modes. Fake TCP opens raw sockets without a socket
-preparation callback in this release.
+The outbound uses tsubasa v1.310.34+f3882286 (`f3882286`) and accepts yamabiko's `tsubasa://` links.
+Wire protocol v2 requires tsubasa 310.x peers, including each relay in a chain. Upstream removed `cc-compete`.
+For a carried session, `server` and `port` identify the first relay, and `ports` can list additional ports and ranges
+to try at startup. `via` supplies the chain's password, and `password` authenticates the end-to-end session.
+
+TCP and UDP use native relay capabilities when enabled and announced. Supporting peers share one UDP socket across
+destinations and fragment datagrams up to 4096 bytes. Peers without extended UDP use a stream per destination and retain
+their carrier-sized datagram limit. The packet fallback takes one address per family in `tun-addr`, with `10.9.0.2/24`
+as the default. The core releases a carrier 60 seconds after its last flow closes. The outbound rejects `dialer-proxy`
+and Fake TCP modes. Fake TCP opens raw sockets without a socket preparation callback in this release.
 
 ## `linux-musl` Builds
 

@@ -25,7 +25,6 @@ pub struct TsubasaOpts {
     pub pmtu: bool,
     pub reorder: bool,
     pub cc: bool,
-    pub cc_compete: bool,
     pub max_rate: String,
     pub hop: String,
     pub keepalive: String,

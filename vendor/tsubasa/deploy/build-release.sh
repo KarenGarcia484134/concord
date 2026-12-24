@@ -8,13 +8,16 @@
 # Environment: PANEL_DIR, the desktop panel as `flutter build windows --release`
 #        leaves it in gui/build/windows/x64/runner/Release: a Windows archive
 #        with yamabiko in it carries the panel beside it, and is not built
-#        without.
+#        without. WINTUN_DIR, the wintun folder of
+#        https://www.wintun.net/builds/wintun-0.14.1.zip: a Windows archive
+#        carries its wintun.dll, which the network adapter needs, and is not
+#        built without.
 #
 # Output: dist/tsubasa-VERSION-OS-ARCH.tar.gz (.zip for Windows, which package
 # managers there unpack), each holding the four commands
 # (static, CGO-free), the licence and its notice, the licences of what the
 # commands are built from (THIRD-PARTY-LICENSES.txt), the README in English and
-# Japanese with docs/how-it-works.md, CHANGELOG and the example configs, and
+# Japanese with the pages of docs/, CHANGELOG and the example configs, and
 # dist/SHA256SUMS-VERSION over the archives.
 # Nothing of the build host or the time goes in: built twice from one checkout
 # the archives are identical, and the binaries depend on the source and the Go
@@ -98,12 +101,21 @@ for target in "${targets[@]}"; do
 		go run ./gui/tool/checkicons "$PANEL_DIR"
 		cp -r "$PANEL_DIR"/. "$out/"
 	fi
-	cp LICENSE NOTICE README.md README.ja.md CHANGELOG.md THREAT-MODEL.md PROTOCOL.md "$out/"
-	# The README links to it; yamabiko's tree has none.
-	if [ -f docs/how-it-works.md ]; then
-		mkdir -p "$out/docs"
-		cp docs/how-it-works.md "$out/docs/"
+	if [ "$os" = windows ]; then
+		# As WireGuard LLC built and signed it: its licence lets it go along
+		# with a program that uses it by the calls of its wintun.h alone.
+		dll="${WINTUN_DIR:-}/bin/$arch/wintun.dll"
+		if ! echo "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce *$dll" | sha256sum -c --status 2> /dev/null; then
+			echo "build-release: $dll is not that of wintun 0.14.1 for amd64: unpack https://www.wintun.net/builds/wintun-0.14.1.zip and point WINTUN_DIR at its wintun folder" >&2
+			exit 1
+		fi
+		cp "$dll" "$out/"
+		{ printf '\n==== wintun.dll 0.14.1, beside the commands, from https://www.wintun.net\n\n'; tr -d '\r' < "$WINTUN_DIR/LICENSE.txt"; } >> "$out/THIRD-PARTY-LICENSES.txt"
 	fi
+	cp LICENSE NOTICE README.md README.ja.md CHANGELOG.md THREAT-MODEL.md PROTOCOL.md "$out/"
+	# The README links to these.
+	mkdir -p "$out/docs"
+	cp docs/*.md "$out/docs/"
 	cp -r deploy "$out/deploy"
 	# Fixed order, owner, times and modes, and no timestamp in the gzip header:
 	# the archive depends on its contents alone. A zip the same way, written by
@@ -112,8 +124,15 @@ for target in "${targets[@]}"; do
 		go run ./packaging/zipdir dist "$name"
 		ext_out=zip
 	else
-		tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime='2026-01-01 00:00:00Z' \
-			--mode='u=rwX,go=rX' -cf - "$name" | gzip -n -9 > "dist/${name}.tar.gz"
+		# The commands last, by themselves: where the archive is built on
+		# Windows no file has the executable bit for tar to take.
+		exes=() skip=()
+		for cmd in "${cmds[@]}"; do exes+=("$name/$cmd"); skip+=("--exclude=$name/$cmd"); done
+		pack=(tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime='2026-01-01 00:00:00Z')
+		"${pack[@]}" --mode='u=rwX,go=rX' "${skip[@]}" -cf "dist/${name}.tar" "$name"
+		"${pack[@]}" --mode=0755 -rf "dist/${name}.tar" "${exes[@]}"
+		gzip -n -9 < "dist/${name}.tar" > "dist/${name}.tar.gz"
+		rm "dist/${name}.tar"
 		ext_out=tar.gz
 	fi
 	rm -rf "$out"

@@ -32,7 +32,6 @@ pub(super) fn parse_tsubasa(f: &mut Fields<'_>) -> R<TsubasaOpts> {
         pmtu: f.opt_bool("pmtu")?.unwrap_or(true),
         reorder: f.opt_bool("reorder")?.unwrap_or(true),
         cc: f.boolean("cc")?,
-        cc_compete: f.boolean("cc-compete")?,
         max_rate: f.string("max-rate")?,
         hop: f.string("hop")?,
         keepalive: f.string("keepalive")?,
@@ -78,8 +77,6 @@ fn validate(o: &TsubasaOpts) -> Result<(), ConfigError> {
         "'fec-gen' or 'fec-min': exceeds the relay generation limit"
     } else if o.paths > 1 && !matches!(o.transport.as_str(), "udp" | "auto") {
         "'paths': multiple paths require UDP transport"
-    } else if o.cc_compete && !o.cc {
-        "'cc-compete': requires 'cc'"
     } else if !o.fec_target.is_empty()
         && !o
             .fec_target
@@ -134,7 +131,6 @@ mod tests {
             json!({"transport": "tcp", "via": "example.com:443"}),
             json!({"transport": "faketcp"}),
             json!({"transport": "faketcp-auto"}),
-            json!({"cc-compete": true}),
             json!({"transport": "invalid"}),
             json!({"look": "invalid"}),
             json!({"obfs-prefix": "invalid"}),

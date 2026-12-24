@@ -118,6 +118,7 @@ func (s *Stream) SendDatagram(p []byte) error {
 			c.dgOut = append(c.dgOut, outDatagram{s, frame, now})
 		}
 	}
+	c.dgWait.Store(true)
 	c.mu.Unlock()
 	c.signal()
 	return nil
@@ -251,6 +252,9 @@ func (s *Stream) deliverDatagram(p []byte) (overrun bool) {
 // datagramHead is the room the oldest queued datagram takes in a packet, 0
 // with none queued. The caller does not hold c.mu.
 func (c *Conn) datagramHead() int {
+	if !c.dgWait.Load() {
+		return 0
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.dgOut) == 0 {
@@ -273,11 +277,11 @@ func uvLen(v uint64) int {
 // dropping those too old to be of use and any no packet can hold. The caller
 // does not hold c.mu.
 func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
+	if !c.dgWait.Load() {
+		return b, frames // every packet built comes by here
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.dgOut) == 0 {
-		return b, frames // every packet built comes by here: no clock read for none
-	}
 	now := time.Now()
 	for len(c.dgOut) > 0 {
 		d := c.dgOut[0]
@@ -305,5 +309,6 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 		c.dgSent++
 		c.newData = true
 	}
+	c.dgWait.Store(len(c.dgOut) > 0)
 	return b, frames
 }

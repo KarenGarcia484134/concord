@@ -172,7 +172,7 @@ impl Tsubasa {
             "fec_target": o.fec_target.parse::<f64>().unwrap_or_default(), "harq": o.harq,
             "paths": o.paths, "mtu": o.mtu, "window": o.window, "policy": o.policy,
             "calibrate": o.calibrate, "pmtu": o.pmtu, "reorder": o.reorder,
-            "cc": o.cc, "cc_compete": o.cc_compete, "max_rate": o.max_rate,
+            "cc": o.cc, "max_rate": o.max_rate,
             "hop": o.hop, "keepalive": o.keepalive, "start_timeout_ms": timeout,
         })
         .to_string()

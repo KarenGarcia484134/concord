@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/crypto"
@@ -23,21 +24,53 @@ import (
 //	password = "another"
 //	ips = ["10.9.0.3", "10.9.1.0/24"]
 //
-// An address without a prefix length is that one address.
+//	[carol]
+//	password = "a third"
+//	ips = "none"
+//
+// An address without a prefix length is that one address. "none" says, as it
+// has to be said, that the client has no inner address: it is served streams
+// alone (-streams), and its inner packets are refused.
 func loadPeers(path string) ([]relay.Peer, error) {
 	d, err := conf.ParseFile(path)
 	if err != nil {
 		return nil, err
 	}
-	peers, err := peersFromDoc(d, crypto.DerivePSK)
+	derived.Lock()
+	defer derived.Unlock()
+	keys := map[string][]byte{}
+	var fresh []string
+	peers, err := peersFromDoc(d, func(pw string) []byte {
+		if _, seen := keys[pw]; !seen {
+			if keys[pw] = derived.keys[pw]; keys[pw] == nil {
+				fresh = append(fresh, pw)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	if len(peers) > relay.MaxClients {
 		return nil, fmt.Errorf("peers: %d clients, at most %d", len(peers), relay.MaxClients)
 	}
-	return peers, nil
+	for i, k := range derivePSKs(fresh...) {
+		keys[fresh[i]] = k
+	}
+	derived.keys = keys
+	return peersFromDoc(d, func(pw string) []byte { return keys[pw] })
 }
+
+// derived is the key of each password in the file as it was last read: read
+// again, the file costs a derivation for each that is new. Sixty-four of them
+// kept two processors busy for seconds, and everyone the server serves waited
+// behind that.
+var derived struct {
+	sync.Mutex
+	keys map[string][]byte
+}
+
+var derivePSKs = crypto.DerivePSKs // tests count what it is asked for
 
 // peersFromDoc is the file's clients, each under the key derive gives its password.
 func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error) {
@@ -66,8 +99,17 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 			return nil, fmt.Errorf("peers: [%s] has no password", name)
 		}
 		p := relay.Peer{Name: name, PSK: derive(pw), Refuse: strings.TrimSpace(d.Str(name+".refuse", ""))}
-		for _, raw := range d.Strs(name + ".ips") {
+		ips := d.Strs(name + ".ips")
+		if len(ips) == 1 && strings.TrimSpace(ips[0]) == "none" {
+			p.StreamsOnly = true
+			peers = append(peers, p)
+			continue
+		}
+		for _, raw := range ips {
 			raw = strings.TrimSpace(raw)
+			if raw == "none" {
+				return nil, fmt.Errorf("peers: [%s]: \"none\" stands alone, for a client served streams only, not beside addresses", name)
+			}
 			pfx, err := netip.ParsePrefix(raw)
 			if err != nil {
 				addr, aerr := netip.ParseAddr(raw)
@@ -82,7 +124,7 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 			p.AllowedIPs = append(p.AllowedIPs, pfx)
 		}
 		if len(p.AllowedIPs) == 0 {
-			return nil, fmt.Errorf("peers: [%s] has no ips: a client with a key of its own must be bound to its inner address", name)
+			return nil, fmt.Errorf("peers: [%s] has no ips: a client with a key of its own is bound to its inner addresses, or has ips = \"none\" to be served streams only (-streams)", name)
 		}
 		peers = append(peers, p)
 	}

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // Package crypto is tsubasa's session layer: a one-round-trip authenticated key
-// exchange followed by an AEAD-sealed data channel. It is built entirely from
-// audited standard-library primitives -- X25519 (crypto/ecdh), HKDF-SHA256
-// (crypto/hkdf) and AES-256-GCM (crypto/aes + crypto/cipher). No cipher, MAC or
-// KDF is reimplemented here.
+// exchange followed by an AEAD-sealed data channel. It is built from audited
+// standard-library primitives -- X25519 (crypto/ecdh), HKDF-SHA256
+// (crypto/hkdf) and AES-256-GCM (crypto/aes + crypto/cipher) -- but for
+// AES-256-GCM on processors with wide AES instructions, which is this
+// project's own (internal/vaes).
 //
 // SECURITY NOTE. The hand-written part is only the *choreography* below (which
 // public keys get mixed into which HKDF call, the replay window, the handshake
@@ -43,16 +44,22 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand/v2"
+	"runtime"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/internal/vaes"
 	"golang.org/x/crypto/argon2"
 )
 
 const (
 	// Overhead is the wire bytes a data packet adds on top of the inner frame:
 	// sid(4) + counter(8) + GCM tag(16). Mirror this as sizing.Params.Overhead.
-	Overhead = 4 + 8 + 16
+	Overhead = HeaderSize + tagSize
+	// HeaderSize of them come before it.
+	HeaderSize = 4 + 8
 	// HSPadTo is the smallest a handshake datagram is sent, and HSMax the largest:
 	// each is sent at a length drawn between them. HSMax plus the outer
 	// obfuscation's 17 bytes is 297, below the canonical drop window (wire >=
@@ -79,9 +86,14 @@ const (
 // still does; two ends settle on the highest both speak. A change to the wire
 // that an older peer would misread takes a new version. One an older peer simply
 // cannot use takes a capability bit instead.
+//
+// 2 is generation 310: what the ends tell each other beside the traffic goes
+// as fields behind whatever frame is going (frame.FlagFields), and the frames
+// that carried it in 1 are gone. An end of 1 would take a datagram with
+// fields for one of a type it does not know, so the two do not meet.
 const (
-	Version    uint8 = 1
-	MinVersion uint8 = 1
+	Version    uint8 = 2
+	MinVersion uint8 = 2
 )
 
 // Caps is a set of capabilities: optional parts of the protocol that a build
@@ -110,15 +122,16 @@ const CapDatagram Caps = 1 << 4
 // in order. Used only where both ends announce it.
 const CapCarry Caps = 1 << 5
 
-// Concord: CapUDPEx extends datagram payloads only when both peers announce it.
-const CapUDPEx Caps = 1 << 6
+// CapHops: the end is a relay with hops beyond it, and says how they are
+// doing when asked (frame.FieldWantHops). A responder's to announce; the
+// initiator asks only one that has.
+const CapHops Caps = 1 << 6
 
-// CapOldStream is how 1.0.0-rc.2 and its patch releases announced their
-// streams and the datagrams on them. Their stream packets are not the ones
-// this build reads, so it never announces these bits and no stream is opened
-// with such a peer; an end that sees them from its peer says which release
-// that is (Session.PeerAnnounced).
-const CapOldStream Caps = 1<<1 | 1<<2
+// Bits 1 and 2 are not used: releases that spoke version 1 announced an
+// earlier form of streams with them.
+
+// Concord: CapUDPEx extends datagram payloads only when both peers announce it.
+const CapUDPEx Caps = 1 << 63
 
 // Capabilities is what this build announces.
 const Capabilities Caps = CapPQ | CapStream | CapDatagram | CapUDPEx
@@ -207,9 +220,36 @@ var pskSalt = []byte("tsubasa-psk-v1\x00\x00")
 //
 // It takes a fraction of a second and 64 MiB each time; derive once and keep
 // the key.
-func DerivePSK(password string) []byte {
-	return argon2.IDKey([]byte(password), pskSalt, pskTime, pskMemory, pskThreads, keySize)
+func DerivePSK(password string) []byte { return DerivePSKs(password)[0] }
+
+// DerivePSKs is the key of each password, in the memory of one: what a key
+// took is collected before the next. Where something small has come to lie in
+// the place it left, the next goes elsewhere, and only a limit has the runtime
+// return the one before it takes the other. After the last all of it is
+// returned, which the runtime would put off for minutes.
+func DerivePSKs(passwords ...string) [][]byte {
+	if len(passwords) == 0 {
+		return nil
+	}
+	deriving.Lock()
+	defer deriving.Unlock()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	limit := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(limit)
+	debug.SetMemoryLimit(min(limit, int64(m.Sys-m.HeapReleased)+pskMemory<<10*5/4))
+	keys := make([][]byte, len(passwords))
+	for i, p := range passwords {
+		if i > 0 {
+			runtime.GC()
+		}
+		keys[i] = argon2.IDKey([]byte(p), pskSalt, pskTime, pskMemory, pskThreads, keySize)
+	}
+	debug.FreeOSMemory()
+	return keys
 }
+
+var deriving sync.Mutex // one at a time: the memory, and the limit
 
 // handshakeKey derives a per-handshake AEAD key by binding the in-clear ephemeral
 // public key(s) into the HKDF info, so no two handshakes ever seal under the same
@@ -228,6 +268,9 @@ func concat(a, b []byte) []byte {
 	return append(append(make([]byte, 0, len(a)+len(b)), a...), b...)
 }
 
+// newGCM is for a handshake's key, which opens or seals one datagram, and which
+// a server with many keys makes for each of them to refuse a stranger's: the
+// table vaes makes of a session's costs more than it saves here.
 func newGCM(key []byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key) // 32-byte key selects AES-256
 	if err != nil {
@@ -342,17 +385,23 @@ func (s *Session) Upgraded() bool {
 
 // Seal wraps an inner frame into a wire data packet on path 0, under the
 // session's current keys.
-func (s *Session) Seal(frame []byte) []byte { return s.seal(0, false, frame) }
+func (s *Session) Seal(frame []byte) []byte { return s.seal(nil, 0, false, frame) }
 
 // SealPath is Seal on a path of the caller's choosing, below MaxPaths.
-func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(path, false, frame) }
+func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(nil, path, false, frame) }
+
+// AppendSealed is SealPath onto dst. A frame that lies in dst's spare room,
+// HeaderSize bytes on from its end, is sealed where it lies.
+func (s *Session) AppendSealed(dst []byte, path uint8, frame []byte) []byte {
+	return s.seal(dst, path, false, frame)
+}
 
 // SealInitial is Seal under the keys the handshake made, whether or not the
 // session has been upgraded since: for the frames of the exchange that leads to
 // Upgrade, which a peer that has not finished it must still be able to read.
-func (s *Session) SealInitial(frame []byte) []byte { return s.seal(0, true, frame) }
+func (s *Session) SealInitial(frame []byte) []byte { return s.seal(nil, 0, true, frame) }
 
-func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
+func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) []byte {
 	if path >= MaxPaths {
 		panic("crypto: path out of range")
 	}
@@ -373,11 +422,13 @@ func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
 	}
 	ctr := uint64(ph)<<63 | uint64(path)<<pathShift | num
 
-	out := make([]byte, 12, 12+len(frame)+tagSize)
-	binary.BigEndian.PutUint32(out[0:4], s.id)
-	binary.BigEndian.PutUint64(out[4:12], ctr)
+	if dst == nil {
+		dst = make([]byte, 0, len(frame)+Overhead)
+	}
+	n := len(dst)
+	out := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(dst, s.id), ctr)
 	// AAD = the cleartext header, so id+counter are authenticated.
-	return k.send.Seal(out, nonceFor(ctr), frame, out[0:12])
+	return k.send.Seal(out, nonceFor(ctr), frame, out[n:])
 }
 
 // Open authenticates and decrypts a wire data packet into its inner frame.
@@ -391,7 +442,13 @@ func (s *Session) Open(wire []byte) ([]byte, error) {
 // OpenPacket is Open that also says which path the packet came on and which
 // keys it was under. A packet under the second phase's keys before Upgrade has
 // run does not authenticate: there is nothing to open it with yet.
-func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) {
+func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) { return s.open(wire, false) }
+
+// OpenPacketIn is OpenPacket with the frame where it lay sealed: wire is
+// spent, whatever comes of it.
+func (s *Session) OpenPacketIn(wire []byte) ([]byte, Packet, error) { return s.open(wire, true) }
+
+func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
 	if len(wire) < 12+tagSize {
 		return nil, Packet{}, ErrShort
 	}
@@ -410,7 +467,11 @@ func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) {
 	if k == nil || pk.Path >= MaxPaths {
 		return nil, Packet{}, ErrAuth
 	}
-	pt, err := k.recv.Open(nil, nonceFor(ctr), wire[12:], wire[0:12])
+	var to []byte
+	if in {
+		to = wire[12:12]
+	}
+	pt, err := k.recv.Open(to, nonceFor(ctr), wire[12:], wire[0:12])
 	if err != nil {
 		return nil, Packet{}, ErrAuth
 	}
@@ -483,11 +544,11 @@ func directionalKeys(prk []byte, context string, initiator bool) (*keys, error) 
 	if initiator {
 		sendKey, recvKey = kC2S, kS2C
 	}
-	send, err := newGCM(sendKey)
+	send, err := vaes.NewGCM(sendKey)
 	if err != nil {
 		return nil, err
 	}
-	recv, err := newGCM(recvKey)
+	recv, err := vaes.NewGCM(recvKey)
 	if err != nil {
 		return nil, err
 	}
@@ -630,7 +691,7 @@ func (i *Initiator) Finish(resp []byte) (*Session, error) {
 // ---- Handshake: responder (server) ----------------------------------------
 
 type Responder struct {
-	psks [][]byte // the keys accepted; a handshake authenticates under exactly one
+	psks atomic.Pointer[[][]byte] // the keys accepted; a handshake authenticates under exactly one. nil: one given up
 
 	min, max uint8 // the versions spoken
 	caps     Caps
@@ -645,7 +706,17 @@ func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk
 // (see AcceptKey): a server that gives each client its own key learns from the
 // handshake which client it is talking to.
 func NewMultiResponder(psks [][]byte) *Responder {
-	return &Responder{psks: psks, min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]int64)}
+	r := &Responder{min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]int64)}
+	r.SetKeys(psks)
+	return r
+}
+
+// SetKeys replaces the keys accepted. A key keeps its place for as long as
+// the responder lives -- AcceptKey names it by that place -- so one given up
+// is left nil, and those added come after the rest.
+func (r *Responder) SetKeys(psks [][]byte) {
+	ks := append([][]byte(nil), psks...)
+	r.psks.Store(&ks)
 }
 
 // Speak sets the protocol versions the responder accepts, in place of the ones
@@ -688,8 +759,9 @@ func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, ke
 
 	var pt []byte
 	key = -1
-	for i, psk := range r.psks {
-		if only >= 0 && i != only {
+	psks := *r.psks.Load()
+	for i, psk := range psks {
+		if (only >= 0 && i != only) || psk == nil {
 			continue
 		}
 		openAEAD, err := newGCM(handshakeKey(psk, ephC)) // Hello key binds ephC
@@ -704,7 +776,7 @@ func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, ke
 	if key < 0 {
 		return nil, nil, 0, ErrAuth
 	}
-	resp, s, err = r.accept(r.psks[key], ephC, pt)
+	resp, s, err = r.accept(psks[key], ephC, pt)
 	return resp, s, key, err
 }
 

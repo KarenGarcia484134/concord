@@ -3,10 +3,15 @@
 package main
 
 import (
+	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/crypto"
 )
 
 func TestPeersFile(t *testing.T) {
@@ -52,6 +57,8 @@ func TestPeersFileRejectsWhatItCannotEnforce(t *testing.T) {
 		"an unknown key":            "[alice]\npassword = \"x\"\nips = [\"10.9.0.2\"]\nroutes = [\"0.0.0.0/0\"]\n",
 		"an address with host bits": "[alice]\npassword = \"x\"\nips = [\"10.9.0.2/24\"]\n",
 		"a hostname":                "[alice]\npassword = \"x\"\nips = [\"alice.example\"]\n",
+		"none beside an address":    "[alice]\npassword = \"x\"\nips = [\"none\", \"10.9.0.2\"]\n",
+		"no addresses as a list":    "[alice]\npassword = \"x\"\nips = []\n",
 	} {
 		d, err := conf.Parse([]byte(body))
 		if err != nil {
@@ -59,6 +66,23 @@ func TestPeersFileRejectsWhatItCannotEnforce(t *testing.T) {
 		}
 		if peers, err := peersFromDoc(d, derive); err == nil {
 			t.Errorf("%s was accepted: %+v", name, peers)
+		}
+	}
+}
+
+// A client with no inner address says so, and is served streams only.
+func TestPeersFileClientServedStreamsOnly(t *testing.T) {
+	d, err := conf.Parse([]byte("[carol]\npassword = \"c\"\nips = \"none\"\n[dave]\npassword = \"d\"\nips = [\"none\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers, err := peersFromDoc(d, func(pw string) []byte { return []byte(pw) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range peers {
+		if !p.StreamsOnly || len(p.AllowedIPs) != 0 {
+			t.Errorf("%s: streams only %v, addresses %v; want streams only and none", p.Name, p.StreamsOnly, p.AllowedIPs)
 		}
 	}
 }
@@ -79,5 +103,49 @@ func TestPeersFileRefusedClient(t *testing.T) {
 	}
 	if peers[1].Refuse != "" {
 		t.Fatalf("a client without the key is refused: %+v", peers[1])
+	}
+}
+
+// The file read again derives the keys of the passwords that are new, and of
+// no other; one with a fault in it derives none.
+func TestPeersFileReadAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "peers.toml")
+	var asked []string
+	derivePSKs = func(pws ...string) [][]byte {
+		asked = append(asked, pws...)
+		keys := make([][]byte, len(pws))
+		for i, pw := range pws {
+			keys[i] = []byte("key:" + pw)
+		}
+		return keys
+	}
+	defer func() { derivePSKs, derived.keys = crypto.DerivePSKs, nil }()
+	client := func(name, pw, ip string) string {
+		return fmt.Sprintf("[%s]\npassword = %q\nips = [%q]\n", name, pw, ip)
+	}
+	alice, bob := client("alice", "a", "10.9.0.2"), client("bob", "b", "10.9.0.3")
+	for _, step := range []struct{ body, want string }{
+		{alice + bob, "a b"},
+		{alice + bob, ""},
+		{alice + client("bob", "b2", "10.9.0.3") + client("carol", "a", "10.9.0.4"), "b2"},
+		{client("dave", "d", "10.9.0.5") + "[eve]\npassword = \"e\"\n", ""}, // no ips
+		{alice + bob, "b"}, // forgotten when the file no longer had it
+	} {
+		if err := os.WriteFile(path, []byte(step.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		asked = nil
+		peers, err := loadPeers(path)
+		if bad := strings.Contains(step.body, "eve"); bad != (err != nil) {
+			t.Fatalf("%q: %v", step.body, err)
+		}
+		if got := strings.Join(asked, " "); got != step.want {
+			t.Fatalf("%q: derived the keys of %q, want %q", step.body, got, step.want)
+		}
+		for _, p := range peers {
+			if !strings.Contains(step.body, fmt.Sprintf("[%s]\npassword = %q\n", p.Name, strings.TrimPrefix(string(p.PSK), "key:"))) {
+				t.Fatalf("%q: %s has %q", step.body, p.Name, p.PSK)
+			}
+		}
 	}
 }

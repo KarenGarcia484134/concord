@@ -71,7 +71,9 @@ func addMul(dst, src []byte, c byte) {
 	src = src[:len(dst)]
 	n := 0
 	if k := best; k != nil && len(dst) >= k.block {
-		n = len(dst) &^ (k.block - 1)
+		if n = len(dst); !k.tail {
+			n &^= k.block - 1
+		}
 		k.mulAdd(dst[:n], src[:n], c)
 	}
 	row := &gfMul[c]
@@ -212,6 +214,10 @@ func fillCoeffs(dst []byte, seed uint32, mixed bool) {
 func fillCoeffsMixed(dst []byte, seed uint32) {
 	const lo7 = 0x7f7f7f7f7f7f7f7f
 	x := uint64(seed) * 0x9e3779b97f4a7c15
+	if k := best; k != nil && k.coeffs && len(dst) > 0 {
+		coeffsWide(dst, x)
+		return
+	}
 	for i := 0; i < len(dst); i += 8 {
 		x += 0x9e3779b97f4a7c15
 		z := x

@@ -24,7 +24,8 @@ func pqWait(rtt time.Duration) time.Duration {
 
 // pqIO is the wire the exchange runs over.
 type pqIO struct {
-	ctx   context.Context
+	ctx   context.Context // Concord: provisional dials can be superseded during either flight
+	until time.Time
 	read  func([]byte) (int, error)
 	write func([]byte) error
 	// deadline bounds the next read. Nil on a wire that loses nothing (a stream):
@@ -57,6 +58,9 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 	}
 	wait := pqWait(rtt)
 	end := time.Now().Add(pqTimeout)
+	if !io.until.IsZero() && io.until.Before(end) {
+		end = io.until
+	}
 	if io.ctx != nil {
 		if dl, ok := io.ctx.Deadline(); ok && dl.Before(end) {
 			end = dl
@@ -65,11 +69,6 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 	next := time.Now().Add(wait)
 	buf := make([]byte, maxDatagram)
 	for l.PQPending() {
-		if io.ctx != nil {
-			if err := io.ctx.Err(); err != nil {
-				return err
-			}
-		}
 		if err := l.PQErr(); err != nil {
 			return fmt.Errorf("post-quantum exchange: %w", err)
 		}
@@ -89,6 +88,11 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 				until = end
 			}
 			if err := io.deadline(until); err != nil {
+				return err
+			}
+		}
+		if io.ctx != nil {
+			if err := io.ctx.Err(); err != nil {
 				return err
 			}
 		}
@@ -123,11 +127,11 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 	if c.noPQ {
 		caps &^= crypto.CapPQ
 	}
-	if c.oldStreams {
-		caps = caps&^(crypto.CapStream|crypto.CapDatagram|crypto.CapUDPEx) | crypto.CapOldStream
-	}
 	if c.bare && !c.noBare {
 		caps |= crypto.CapCarry
+	}
+	if c.relays {
+		caps |= crypto.CapHops
 	}
 	return caps
 }
@@ -135,7 +139,7 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 // newInitiator is a handshake initiator announcing what this configuration does.
 func (c Config) newInitiator() (*crypto.Initiator, error) {
 	i, err := crypto.NewInitiator(c.PSK)
-	if err == nil && (c.noPQ || c.oldStreams || c.bare) {
+	if err == nil && (c.noPQ || c.bare) {
 		i.Announce(c.announced(crypto.Capabilities))
 	}
 	return i, err
