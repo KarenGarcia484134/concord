@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use super::{ConfigError, Fields, R, TsubasaOpts, server_port};
+use super::{ConfigError, Fields, R, TsubasaOpts, quarantine, server_port};
 
 pub(super) fn parse_tsubasa(f: &mut Fields<'_>) -> R<TsubasaOpts> {
     let (server, port) = server_port(f)?;
@@ -44,7 +44,17 @@ pub(super) fn parse_tsubasa(f: &mut Fields<'_>) -> R<TsubasaOpts> {
     Ok(opts)
 }
 
-fn validate(o: &TsubasaOpts) -> Result<(), ConfigError> {
+fn validate(o: &TsubasaOpts) -> R<()> {
+    match o.transport.as_str() {
+        "tcp" => return quarantine("'transport: tcp' was removed upstream in tsubasa 312"),
+        "faketcp" | "faketcp-auto" | "auto" => {
+            return quarantine("'transport': Fake TCP is not supported by this core");
+        }
+        _ => {}
+    }
+    if o.look == "tls" {
+        return quarantine("'look: tls' requires Fake TCP, which this core does not support");
+    }
     let invalid = match o.transport.as_str() {
         _ if o.password.is_empty() => "'password': required",
         _ if o.port == 0 => "'port': expected a nonzero port",
@@ -53,13 +63,8 @@ fn validate(o: &TsubasaOpts) -> Result<(), ConfigError> {
             "quic" if o.obfs => "'look': cannot be combined with 'obfs'",
             "quic" if o.sni.is_empty() => "'look': requires 'sni'",
             "quic" => "",
-            "tls" => "'look: tls' requires Fake TCP, which this core does not support",
             _ => "'look': expected quic or an empty value",
         },
-        "tcp" => "'transport: tcp' was removed upstream in tsubasa 312",
-        "faketcp" | "faketcp-auto" | "auto" => {
-            "'transport': Fake TCP is not supported by this core"
-        }
         _ => "'transport': expected udp",
     };
     let invalid = if !invalid.is_empty() {
@@ -85,7 +90,7 @@ fn validate(o: &TsubasaOpts) -> Result<(), ConfigError> {
     } else {
         return Ok(());
     };
-    Err(ConfigError::new(invalid))
+    Err(ConfigError::new(invalid).into())
 }
 
 fn inner_addresses(text: &str) -> Result<Vec<IpAddr>, ConfigError> {
@@ -117,8 +122,31 @@ fn inner_addresses(text: &str) -> Result<Vec<IpAddr>, ConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Capabilities, parse_proxy};
+    use crate::{Capabilities, ProxyParse, parse_proxy};
     use serde_json::json;
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test fixture objects")]
+    fn quarantines_unsupported_tsubasa_modes() {
+        for extra in [
+            json!({"transport": "tcp"}),
+            json!({"transport": "auto"}),
+            json!({"look": "tls", "sni": "example.com"}),
+            json!({"transport": "faketcp"}),
+            json!({"transport": "faketcp-auto"}),
+        ] {
+            let mut node = json!({"type": "tsubasa", "name": "test", "server": "example.com", "port": 443, "password": "test"});
+            let node = node.as_object_mut().unwrap();
+            node.extend(extra.as_object().unwrap().clone());
+            assert!(
+                matches!(
+                    parse_proxy(node, &Capabilities::full()),
+                    Ok(ProxyParse::Quarantined { .. })
+                ),
+                "{node:?}"
+            );
+        }
+    }
 
     #[test]
     #[allow(clippy::unwrap_used, reason = "test fixture objects")]
@@ -126,11 +154,6 @@ mod tests {
         for extra in [
             json!({"look": "quic"}),
             json!({"sni": "example.com", "look": "quic", "obfs": true}),
-            json!({"transport": "tcp"}),
-            json!({"transport": "auto"}),
-            json!({"look": "tls", "sni": "example.com"}),
-            json!({"transport": "faketcp"}),
-            json!({"transport": "faketcp-auto"}),
             json!({"transport": "invalid"}),
             json!({"look": "invalid"}),
             json!({"obfs-prefix": "invalid"}),
