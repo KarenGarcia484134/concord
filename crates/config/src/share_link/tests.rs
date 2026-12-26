@@ -782,7 +782,7 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
 #[test]
 fn tsubasa_links_round_trip_yamabiko_fields() {
     let links = [
-        "tsubasa://a%3Ab%40c@[2001:db8::2]:8443?obfs=tls&transport=tcp&sni=example.com&fec=false&mtu=1300&streams-tcp=false#Tokyo%20TCP",
+        "tsubasa://a%3Ab%40c@[2001:db8::2]:8443?obfs=tls&transport=udp&sni=example.com&fec=false&mtu=1300&streams-tcp=false#Tokyo%20UDP",
         "tsubasa://a:b@example.com:443?look=quic&sni=example.com&via=chain%20password&paths=2&max-rate=30M&hop=5m&cc=true&window=auto&streams-udp=false&tun-addr=10.9.0.9/24,fd09::2/64&ports=443,8443-8445#Tokyo",
     ];
     for link in links {

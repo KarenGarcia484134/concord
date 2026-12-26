@@ -464,6 +464,12 @@
     "tsubasa.obfs-prefix": [
       "none",
       "tls"
+    ],
+    "tsubasa.transport": [
+      "udp"
+    ],
+    "tsubasa.look": [
+      "quic"
     ]
   },
   "rule-types": {

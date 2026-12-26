@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/ferry"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 )
@@ -102,6 +103,8 @@ func (s *Server) openFullCone(context.Context, string) (net.Conn, error) {
 	}
 	return &fullConeSocket{UDPConn: wire, server: s}, nil
 }
+
+func (w *fullConeSocket) WaitRead() bool { return ferry.Wait(w.UDPConn) }
 
 func (w *fullConeSocket) Read(p []byte) (int, error) {
 	const head = 256

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
 )
 
@@ -26,7 +27,7 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			cfg := probeCfg()
-			cfg.noPQ = true
+			cfg.without = crypto.CapPQ
 			wire := udpListen(t)
 			defer wire.Close()
 			server := NewServer(wire, wire.LocalAddr().(*net.UDPAddr), cfg)
@@ -47,11 +48,10 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var result *serverSession
-				server.adopt(ctx, session, key, addr, func(s *serverSession) error {
-					result = s
-					return nil
-				})
+				server.adopt(ctx, session, worn{key: key, as: bare}, "", addr, func() error { return nil })
+				server.mu.Lock()
+				result := server.sessions[session.ID()]
+				server.mu.Unlock()
 				if result == nil {
 					t.Fatal("handshake was not adopted")
 				}
@@ -77,7 +77,7 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 			if tc.winnerFirst {
 				winner, winnerLink, loser = first, firstLink, second
 			}
-			server.handle(ctx, winnerLink.Keepalive(), addr, -1, wire)
+			server.handle(ctx, winnerLink.Keepalive(), addr, winner, wire)
 			if winner.adoption.Load() != adoptionConfirmed {
 				t.Fatal("winner was not confirmed by its first packet")
 			}

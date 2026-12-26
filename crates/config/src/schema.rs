@@ -64,6 +64,8 @@ pub fn config_schema() -> Value {
         json!({
             "ip-stack.congestion-controller": CONGESTION_CONTROLLERS,
             "tsubasa.obfs-prefix": ["none", "tls"],
+            "tsubasa.transport": ["udp"],
+            "tsubasa.look": ["quic"],
         }),
     );
     schema.insert(

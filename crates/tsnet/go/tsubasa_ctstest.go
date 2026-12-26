@@ -179,12 +179,12 @@ func stopTestTsubasaClient(c *tsubasaClient) error {
 //export ctbt_packet_server
 func ctbt_packet_server(port C.int32_t, out *C.char, length *C.size_t) C.int64_t {
 	loopback := net.IPv4(127, 0, 0, 1)
-	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: loopback})
+	wire, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loopback})
 	if err != nil {
 		return refuse(err.Error(), out, length)
 	}
-	cfg := relay.Config{PSK: tsubasaPSK(testTsubasaPassword), MaxWire: 1452}
-	server := relay.NewStreamServer(ln, &net.UDPAddr{IP: loopback, Port: int(port)}, cfg)
+	cfg := relay.Config{PSK: tsubasaPSK(testTsubasaPassword), MaxWire: 1452, Streams: false}
+	server := relay.NewServer(wire, &net.UDPAddr{IP: loopback, Port: int(port)}, cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -193,11 +193,11 @@ func ctbt_packet_server(port C.int32_t, out *C.char, length *C.size_t) C.int64_t
 	}()
 	closeServer := func() {
 		cancel()
-		_ = ln.Close()
+		_ = wire.Close()
 		<-done
 	}
 	id := ctbNext.Add(1)
 	ctbHandles.Store(id, &tsubasaFixture{close: closeServer})
-	_ = refuse(ln.Addr().String(), out, length)
+	_ = refuse(wire.LocalAddr().String(), out, length)
 	return C.int64_t(id)
 }

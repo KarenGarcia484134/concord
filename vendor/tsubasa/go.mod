@@ -1,5 +1,6 @@
 module github.com/AFK-in-RL/tsubasa
 
+// Concord: keep the toolchain pinned by the FFI module.
 go 1.27.3
 
 require (

@@ -167,7 +167,7 @@ impl Tsubasa {
         json!({
             "servers": servers, "password": o.password, "via": o.via,
             "transport": o.transport, "obfs": o.obfs, "obfs_prefix": o.obfs_prefix,
-            "look": o.look, "sni": o.sni, "skip_cert_verify": o.skip_cert_verify,
+            "look": o.look, "sni": o.sni,
             "fec": o.fec, "fec_gen": o.fec_gen, "fec_min": o.fec_min,
             "fec_target": o.fec_target.parse::<f64>().unwrap_or_default(), "harq": o.harq,
             "paths": o.paths, "mtu": o.mtu, "window": o.window, "policy": o.policy,

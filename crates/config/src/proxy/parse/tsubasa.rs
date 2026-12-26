@@ -18,7 +18,6 @@ pub(super) fn parse_tsubasa(f: &mut Fields<'_>) -> R<TsubasaOpts> {
         obfs_prefix: f.string("obfs-prefix")?,
         look: f.string("look")?,
         sni: f.string("sni")?,
-        skip_cert_verify: f.boolean("skip-cert-verify")?,
         fec: f.opt_bool("fec")?.unwrap_or(true),
         fec_gen: f.u16("fec-gen")?,
         fec_min: f.u16("fec-min")?,
@@ -49,16 +48,19 @@ fn validate(o: &TsubasaOpts) -> Result<(), ConfigError> {
     let invalid = match o.transport.as_str() {
         _ if o.password.is_empty() => "'password': required",
         _ if o.port == 0 => "'port': expected a nonzero port",
-        "udp" | "tcp" | "auto" => match o.look.as_str() {
+        "udp" => match o.look.as_str() {
             "" => "",
-            "quic" | "tls" if o.obfs => "'look': cannot be combined with 'obfs'",
-            "quic" | "tls" if o.sni.is_empty() => "'look': requires 'sni'",
-            "tls" if o.transport == "udp" => "'look: tls' requires TCP transport",
-            "quic" | "tls" => "",
-            _ => "'look': expected quic or tls",
+            "quic" if o.obfs => "'look': cannot be combined with 'obfs'",
+            "quic" if o.sni.is_empty() => "'look': requires 'sni'",
+            "quic" => "",
+            "tls" => "'look: tls' requires Fake TCP, which this core does not support",
+            _ => "'look': expected quic or an empty value",
         },
-        "faketcp" | "faketcp-auto" => "'transport': fake TCP is not supported by this core",
-        _ => "'transport': expected udp, tcp or auto",
+        "tcp" => "'transport: tcp' was removed upstream in tsubasa 312",
+        "faketcp" | "faketcp-auto" | "auto" => {
+            "'transport': Fake TCP is not supported by this core"
+        }
+        _ => "'transport': expected udp",
     };
     let invalid = if !invalid.is_empty() {
         invalid
@@ -69,14 +71,10 @@ fn validate(o: &TsubasaOpts) -> Result<(), ConfigError> {
         "" | "auto" | "padup" | "pad-up" | "pad" | "split"
     ) {
         "'policy': expected auto, padup or split"
-    } else if o.transport == "tcp" && !o.via.is_empty() {
-        "'via': incompatible with TCP transport"
     } else if !o.via.is_empty() && o.via == o.password {
         "'via': the relay chain needs its own password"
     } else if o.fec_gen > 1024 || o.fec_min > if o.fec_gen == 0 { 16 } else { o.fec_gen } {
         "'fec-gen' or 'fec-min': exceeds the relay generation limit"
-    } else if o.paths > 1 && !matches!(o.transport.as_str(), "udp" | "auto") {
-        "'paths': multiple paths require UDP transport"
     } else if !o.fec_target.is_empty()
         && !o
             .fec_target
@@ -128,7 +126,9 @@ mod tests {
         for extra in [
             json!({"look": "quic"}),
             json!({"sni": "example.com", "look": "quic", "obfs": true}),
-            json!({"transport": "tcp", "via": "example.com:443"}),
+            json!({"transport": "tcp"}),
+            json!({"transport": "auto"}),
+            json!({"look": "tls", "sni": "example.com"}),
             json!({"transport": "faketcp"}),
             json!({"transport": "faketcp-auto"}),
             json!({"transport": "invalid"}),

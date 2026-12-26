@@ -3,7 +3,7 @@ module concord/tsnet
 go 1.27.3
 
 require (
-	github.com/AFK-in-RL/tsubasa v1.310.35-0.20261223145550-f3882286a044
+	github.com/AFK-in-RL/tsubasa v1.312.25
 	github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
 	github.com/sagernet/tailscale v1.106.3-sing-box-1.15-mod.1
 	github.com/sagernet/wireguard-go v0.0.8-0.20261126003404-5825d8004736

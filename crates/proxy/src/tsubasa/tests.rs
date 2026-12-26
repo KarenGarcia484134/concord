@@ -96,7 +96,7 @@ async fn tsubasa_ffi_loopback() {
 }
 
 #[tokio::test]
-async fn tsubasa_tcp_carrier_uses_packet_stack() {
+async fn tsubasa_packet_carrier_uses_packet_stack() {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use concord_common::SockOpts;
@@ -111,7 +111,6 @@ async fn tsubasa_tcp_carrier_uses_packet_stack() {
     let fixture =
         TsubasaFixture::start_packet_server(lib, echo.local_addr().unwrap().port()).unwrap();
     let mut raw = config(fixture.server, false);
-    raw.insert("transport".into(), json!("tcp"));
     raw.insert("sni".into(), json!(""));
     raw.insert("obfs".into(), json!(false));
     raw.insert("tun-addr".into(), json!("10.9.0.2/24,fd09::2/64"));

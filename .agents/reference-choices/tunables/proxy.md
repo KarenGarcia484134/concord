@@ -2,7 +2,7 @@
 
 | Item | Value | Basis | Citation or derivation |
 |---|---|---|---|
-| `proxy::tsubasa::idle::IDLE_TIMEOUT` | 60 s | B | Analogous to the vendored stream idle timeout of 120 s (`vendor/tsubasa/relay/streams.go:42`) and Concord's QUIC keepalive period of 15 s with a 30 s idle timeout (`crates/quic/src/transport.rs:10`); a 60 s carrier grace keeps reuse available beyond a short pause. |
+| `proxy::tsubasa::idle::IDLE_TIMEOUT` | 60 s | B | Analogous to tsubasa v1.312.25's stream idle timeout of 120 s (`vendor/tsubasa/relay/streams.go:43`) and Concord's QUIC keepalive period of 15 s with a 30 s idle timeout (`crates/quic/src/transport.rs:10`); a 60 s carrier grace keeps reuse available beyond a short pause. |
 | `proxy::server::ss::UDP_SESSION_IDLE` | 300 s | B | mihomo `v1.19.33` gives its Shadowsocks services `sing.UDPTimeout` = 5 min (`listener/sing/sing.go:32`, passed at `listener/sing_shadowsocks/server.go:58`) as their UDP session expiry; same value. |
 | `proxy::server::vmess::WINDOW` | 120 s | B | sing-vmess `v0.2.5` accepts timestamps within 120 s of its clock (`service.go:211`); same value. Each AuthID is kept until its timestamp is more than this behind the clock. |
 | `proxy::server::tuic::MAX_IDLE` | 15 s | B | mihomo's TUIC server `max-idle-time` 15000 ms when unset (`listener/tuic/server.go:90-92`). |

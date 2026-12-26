@@ -6,7 +6,6 @@ import "C"
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,36 +22,34 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/relay"
-	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
 
 type tsubasaConfig struct {
-	Servers        []string `json:"servers"`
-	Password       string   `json:"password"`
-	Via            string   `json:"via"`
-	Transport      string   `json:"transport"`
-	Obfs           bool     `json:"obfs"`
-	ObfsPrefix     string   `json:"obfs_prefix"`
-	Look           string   `json:"look"`
-	SNI            string   `json:"sni"`
-	SkipCertVerify bool     `json:"skip_cert_verify"`
-	FEC            bool     `json:"fec"`
-	FECGen         int      `json:"fec_gen"`
-	FECMin         int      `json:"fec_min"`
-	FECTarget      float64  `json:"fec_target"`
-	HARQ           bool     `json:"harq"`
-	Paths          int      `json:"paths"`
-	MTU            int      `json:"mtu"`
-	Window         string   `json:"window"`
-	Policy         string   `json:"policy"`
-	Calibrate      bool     `json:"calibrate"`
-	PMTU           bool     `json:"pmtu"`
-	Reorder        bool     `json:"reorder"`
-	CC             bool     `json:"cc"`
-	MaxRate        string   `json:"max_rate"`
-	Hop            string   `json:"hop"`
-	Keepalive      string   `json:"keepalive"`
-	StartTimeout   int64    `json:"start_timeout_ms"`
+	Servers      []string `json:"servers"`
+	Password     string   `json:"password"`
+	Via          string   `json:"via"`
+	Transport    string   `json:"transport"`
+	Obfs         bool     `json:"obfs"`
+	ObfsPrefix   string   `json:"obfs_prefix"`
+	Look         string   `json:"look"`
+	SNI          string   `json:"sni"`
+	FEC          bool     `json:"fec"`
+	FECGen       int      `json:"fec_gen"`
+	FECMin       int      `json:"fec_min"`
+	FECTarget    float64  `json:"fec_target"`
+	HARQ         bool     `json:"harq"`
+	Paths        int      `json:"paths"`
+	MTU          int      `json:"mtu"`
+	Window       string   `json:"window"`
+	Policy       string   `json:"policy"`
+	Calibrate    bool     `json:"calibrate"`
+	PMTU         bool     `json:"pmtu"`
+	Reorder      bool     `json:"reorder"`
+	CC           bool     `json:"cc"`
+	MaxRate      string   `json:"max_rate"`
+	Hop          string   `json:"hop"`
+	Keepalive    string   `json:"keepalive"`
+	StartTimeout int64    `json:"start_timeout_ms"`
 }
 
 var tsubasaKeys = struct {
@@ -97,7 +94,6 @@ type tsubasaClient struct {
 	native       *relay.Client
 
 	mu       sync.Mutex
-	tcpConn  net.Conn
 	children map[int64]func()
 	workers  sync.WaitGroup
 }
@@ -215,55 +211,15 @@ func tsubasaAddrs(values []string) ([]*net.UDPAddr, error) {
 	return addrs, nil
 }
 
-func (c *tsubasaClient) startTCP(o tsubasaConfig, servers []*net.UDPAddr, cfg relay.Config, timeout time.Duration) error {
-	var tlsConfig *tls.Config
-	if o.Look == "" && (o.SNI != "" || o.SkipCertVerify) {
-		tlsConfig = streamconn.ClientTLSConfig(o.SNI, o.SkipCertVerify)
-	}
-	dial := func(ctx context.Context) (net.Conn, error) {
-		var errs []error
-		for _, addr := range servers {
-			try, cancel := ctx, func() {}
-			if len(servers) > 1 {
-				try, cancel = context.WithTimeout(ctx, 1200*time.Millisecond)
-			}
-			conn, err := relay.StreamDialerControl(addr.String(), tlsConfig, cfg.Control)(try)
-			cancel()
-			if err == nil {
-				c.mu.Lock()
-				if c.ctx.Err() != nil {
-					c.mu.Unlock()
-					_ = conn.Close()
-					return nil, net.ErrClosed
-				}
-				c.tcpConn = conn
-				c.mu.Unlock()
-				return conn, nil
-			}
-			errs = append(errs, err)
-		}
-		return nil, errors.Join(errs...)
-	}
-	stopTimer := time.AfterFunc(timeout, c.cancel)
-	client := relay.NewStreamPacketClient(c, dial, cfg)
-	err := client.Start(c.ctx)
-	if !stopTimer.Stop() && err == nil {
-		return context.DeadlineExceeded
-	}
-	return err
-}
-
 func (c *tsubasaClient) start(o tsubasaConfig) error {
 	if o.Password == "" {
 		return errors.New("tsubasa: password is required")
 	}
-	if o.Via != "" {
-		if o.Transport == "tcp" {
-			return errors.New("tsubasa: via cannot be used over TCP")
-		}
-		if o.Via == o.Password {
-			return errors.New("tsubasa: the relay chain needs its own password")
-		}
+	if o.Transport != "" && o.Transport != "udp" {
+		return fmt.Errorf("tsubasa: unsupported transport %q, expected udp", o.Transport)
+	}
+	if o.Via != "" && o.Via == o.Password {
+		return errors.New("tsubasa: the relay chain needs its own password")
 	}
 	servers, err := tsubasaAddrs(o.Servers)
 	if err != nil {
@@ -276,18 +232,6 @@ func (c *tsubasaClient) start(o tsubasaConfig) error {
 	timeout := time.Duration(o.StartTimeout) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 5 * time.Second
-	}
-	deadline := time.Now().Add(timeout)
-	switch o.Transport {
-	case "tcp":
-		return c.startTCP(o, servers, cfg, timeout)
-	case "auto":
-		if o.Look == "tls" && o.Via == "" {
-			return c.startTCP(o, servers, cfg, timeout)
-		}
-	case "", "udp":
-	default:
-		return errors.New("tsubasa: invalid transport")
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer func() {
@@ -304,11 +248,7 @@ func (c *tsubasaClient) start(o tsubasaConfig) error {
 	} else {
 		client = relay.NewPacketClient(c, servers, cfg, keepalive)
 	}
-	udpTimeout := timeout
-	if o.Transport == "auto" && o.Via == "" {
-		udpTimeout = max(timeout/2, time.Second)
-	}
-	timer := time.AfterFunc(udpTimeout, cancel)
+	timer := time.AfterFunc(timeout, cancel)
 	err = client.Start(ctx)
 	if timer.Stop() && err == nil {
 		c.native = client
@@ -318,11 +258,6 @@ func (c *tsubasaClient) start(o tsubasaConfig) error {
 	client.Wait()
 	if err == nil {
 		err = context.DeadlineExceeded
-	}
-	if o.Transport == "auto" && o.Via == "" && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-		if rem := time.Until(deadline); rem > 0 {
-			return c.startTCP(o, servers, cfg, rem)
-		}
 	}
 	return err
 }
@@ -415,10 +350,6 @@ func ctb_stop(h C.int64_t) {
 func (c *tsubasaClient) shutdown() {
 	c.mu.Lock()
 	c.cancel()
-	if c.tcpConn != nil {
-		_ = c.tcpConn.Close()
-		c.tcpConn = nil
-	}
 	for id, closeChild := range c.children {
 		closeChild()
 		ctbHandles.Delete(id)

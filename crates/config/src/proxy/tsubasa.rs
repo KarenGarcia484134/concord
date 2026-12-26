@@ -11,7 +11,6 @@ pub struct TsubasaOpts {
     pub obfs_prefix: String,
     pub look: String,
     pub sni: String,
-    pub skip_cert_verify: bool,
     pub fec: bool,
     pub fec_gen: u16,
     pub fec_min: u16,
