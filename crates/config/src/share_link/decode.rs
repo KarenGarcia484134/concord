@@ -167,7 +167,9 @@ fn decode_tsubasa(line: &str, names: &mut HashMap<String, u32>) -> Option<Map> {
                     insert_text(&mut map, "obfs-prefix", prefix);
                 }
             }
-            "transport" | "look" => insert_text(&mut map, &key, &value.to_ascii_lowercase()),
+            "transport" | "look" | "hello" => {
+                insert_text(&mut map, &key, &value.to_ascii_lowercase());
+            }
             "sni" | "via" | "max-rate" | "hop" | "window" | "tun-addr" | "ports" => {
                 insert_text(&mut map, &key, &value);
             }

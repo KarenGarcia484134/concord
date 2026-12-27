@@ -17,6 +17,7 @@ pub(super) fn parse_tsubasa(f: &mut Fields<'_>) -> R<TsubasaOpts> {
         obfs: f.boolean("obfs")?,
         obfs_prefix: f.string("obfs-prefix")?,
         look: f.string("look")?,
+        hello: f.string("hello")?,
         sni: f.string("sni")?,
         fec: f.opt_bool("fec")?.unwrap_or(true),
         fec_gen: f.u16("fec-gen")?,
@@ -71,6 +72,8 @@ fn validate(o: &TsubasaOpts) -> R<()> {
         invalid
     } else if !matches!(o.obfs_prefix.as_str(), "" | "none" | "tls") {
         "'obfs-prefix': expected none or tls"
+    } else if !matches!(o.hello.as_str(), "" | "browser") {
+        "'hello': expected browser or an empty value"
     } else if !matches!(
         o.policy.trim().to_ascii_lowercase().as_str(),
         "" | "auto" | "padup" | "pad-up" | "pad" | "split"
@@ -156,6 +159,7 @@ mod tests {
             json!({"sni": "example.com", "look": "quic", "obfs": true}),
             json!({"transport": "invalid"}),
             json!({"look": "invalid"}),
+            json!({"hello": "invalid"}),
             json!({"obfs-prefix": "invalid"}),
             json!({"policy": "invalid"}),
             json!({"paths": 17}),

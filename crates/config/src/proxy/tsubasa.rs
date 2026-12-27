@@ -10,6 +10,7 @@ pub struct TsubasaOpts {
     pub obfs: bool,
     pub obfs_prefix: String,
     pub look: String,
+    pub hello: String,
     pub sni: String,
     pub fec: bool,
     pub fec_gen: u16,

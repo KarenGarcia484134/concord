@@ -32,6 +32,7 @@ type tsubasaConfig struct {
 	Obfs         bool     `json:"obfs"`
 	ObfsPrefix   string   `json:"obfs_prefix"`
 	Look         string   `json:"look"`
+	Hello        string   `json:"hello"`
 	SNI          string   `json:"sni"`
 	FEC          bool     `json:"fec"`
 	FECGen       int      `json:"fec_gen"`
@@ -191,6 +192,7 @@ func (o tsubasaConfig) relayConfig(c *tsubasaClient) (relay.Config, time.Duratio
 	}
 	if o.Look != "" {
 		cfg.LookName = o.SNI
+		cfg.TwoKeys = o.Hello == "browser"
 	}
 	cfg.Calib.DiscoverMTU = o.PMTU
 	return cfg, keepalive, cfg.Validate()

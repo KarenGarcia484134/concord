@@ -18,7 +18,7 @@ fn config(server: std::net::SocketAddr, quic: bool) -> concord_config::Map {
     let raw = json!({
         "type": "tsubasa", "name": "loopback", "server": server.ip().to_string(), "port": server.port(),
         "password": "concord loopback test", "obfs": !quic, "obfs-prefix": "tls",
-        "look": if quic { "quic" } else { "" }, "sni": "example.com",
+        "look": if quic { "quic" } else { "" }, "hello": if quic { "browser" } else { "" }, "sni": "example.com",
         "calibrate": false
     });
     raw.as_object().unwrap().clone()
@@ -83,7 +83,8 @@ async fn tsubasa_ffi_loopback() {
                 }
                 assert_eq!(recv.as_slice(), data);
             }
-            let mut oversized = PacketBuf::from_slice(&vec![0; 4097]);
+            let oversized_len = if legacy { 65530 } else { 4097 };
+            let mut oversized = PacketBuf::from_slice(&vec![0; oversized_len]);
             let err = udp.send(&mut oversized, &udp_dst).await.unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
             assert_eq!(err.to_string(), "tsubasa datagram too large");

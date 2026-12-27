@@ -66,6 +66,7 @@ pub fn config_schema() -> Value {
             "tsubasa.obfs-prefix": ["none", "tls"],
             "tsubasa.transport": ["udp"],
             "tsubasa.look": ["quic"],
+            "tsubasa.hello": ["browser"],
         }),
     );
     schema.insert(

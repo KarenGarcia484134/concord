@@ -48,16 +48,25 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				server.adopt(ctx, session, worn{key: key, as: bare}, "", addr, func() error { return nil })
+				server.adopt(ctx, session, worn{key: key, as: bare}, "", addr, func(*serverSession) error { return nil })
 				server.mu.Lock()
 				result := server.sessions[session.ID()]
 				server.mu.Unlock()
 				if result == nil {
 					t.Fatal("handshake was not adopted")
 				}
-				client, err := init.Finish(reply)
-				if err != nil {
-					t.Fatal(err)
+				var client *crypto.Session
+				for _, pkt := range reply {
+					client, err = init.Finish(pkt)
+					if err == nil {
+						break
+					}
+					if !errors.Is(err, crypto.ErrMore) {
+						t.Fatal(err)
+					}
+				}
+				if client == nil {
+					t.Fatal("handshake did not finish")
 				}
 				l, err := link.New(client, cfg.Win, cfg.MaxWire, cfg.Policy)
 				if err != nil {
@@ -102,6 +111,7 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 // Concord: the first answer can win after its retry has already left.
 func TestLateAnswerToAnEarlierHandshakeIsTaken(t *testing.T) {
 	cfg := probeCfg()
+	cfg.without = crypto.CapPQ
 	wire := udpListen(t)
 	defer wire.Close()
 	addr := wire.LocalAddr().(*net.UDPAddr)
@@ -112,7 +122,7 @@ func TestLateAnswerToAnEarlierHandshakeIsTaken(t *testing.T) {
 	defer client.Close()
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := handshakeOver(client, cfg)
+		_, _, err := handshakeOver(client, cfg, handshakeRetry)
 		result <- err
 	}()
 	deadline := time.Now().Add(3 * handshakeRetry)
@@ -129,8 +139,10 @@ func TestLateAnswerToAnEarlierHandshakeIsTaken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wire.WriteToUDP(reply, peer); err != nil {
-		t.Fatal(err)
+	for _, pkt := range reply {
+		if _, err := wire.WriteToUDP(pkt, peer); err != nil {
+			t.Fatal(err)
+		}
 	}
 	select {
 	case err := <-result:

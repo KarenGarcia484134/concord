@@ -470,6 +470,9 @@
     ],
     "tsubasa.look": [
       "quic"
+    ],
+    "tsubasa.hello": [
+      "browser"
     ]
   },
   "rule-types": {

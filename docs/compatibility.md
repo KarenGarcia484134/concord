@@ -883,19 +883,21 @@ HTTP/3 connections are closed with a CONNECTION_CLOSE.
 
 ### Experimental tsubasa (`type: tsubasa`)
 
-The outbound uses tsubasa v1.312.25 (`e70cc8ca`) and accepts yamabiko's `tsubasa://` links.
-Wire protocol v2 supports tsubasa 310 and 312 peers, including each relay in a chain.
+The outbound uses tsubasa v313.05+ (`fb306e7c`) and accepts yamabiko's `tsubasa://` links.
+Wire protocol v2 supports tsubasa 310, 312, and 313 peers, including each relay in a chain.
 For a carried session, `server` and `port` identify the first relay, and `ports` can list additional ports and ranges
 to try at startup. `via` supplies the chain's password, and `password` authenticates the end-to-end session.
 
 TCP and UDP use native relay capabilities when enabled and announced. Supporting peers share one UDP socket across
-destinations and fragment datagrams up to 4096 bytes. Peers without extended UDP use a stream per destination and retain
-their carrier-sized datagram limit. The packet fallback takes one address per family in `tun-addr`, with `10.9.0.2/24`
+destinations and fragment datagrams up to 4096 bytes. Peers without extended UDP use a stream per destination (with
+native packet-carried datagrams on 313+ peers, and the carrier-sized datagram limit on older peers). The packet
+fallback takes one address per family in `tun-addr`, with `10.9.0.2/24`
 as the default. The core releases a carrier 60 seconds after its last flow closes.
 
-Concord uses `transport: udp` and accepts `look: quic` or an empty look. Upstream 312 removed single-TCP tunneling.
+Concord uses `transport: udp` and accepts `look: quic` (with optional `hello: browser` for 313+ servers) or an empty
+look. Upstream 312 removed single-TCP tunneling.
 Its `transport: auto` and `look: tls` use Fake TCP, which requires raw sockets outside Concord's socket preparation
-path. The outbound rejects these modes, explicit Fake TCP, and `dialer-proxy`.
+path. The outbound quarantines these modes and rejects explicit `dialer-proxy`.
 
 ## `linux-musl` Builds
 

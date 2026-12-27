@@ -118,6 +118,7 @@ fn tsubasa(f: Fields<'_>) -> String {
         "transport",
         "sni",
         "look",
+        "hello",
         "via",
         "fec",
         "paths",

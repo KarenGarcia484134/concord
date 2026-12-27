@@ -78,6 +78,8 @@ type Stream struct {
 	deadlineTimer                    *time.Timer
 
 	dgIn      [][]byte                     // datagrams arrived and unread (datagram.go)
+	dgHeld    int                          // their bytes
+	dgRead    bool                         // somebody has asked for one
 	fragments map[uint16]*datagramAssembly // Concord: incomplete UDPEx datagrams for this stream
 }
 
@@ -96,8 +98,24 @@ func (s *Stream) Addr() string {
 	return s.addr
 }
 
-// ID is the stream's number within its connection.
-func (s *Stream) ID() uint64 { return s.id }
+// ID is the stream's number within its connection, which Conn is.
+func (s *Stream) ID() uint64  { return s.id }
+func (s *Stream) Conn() *Conn { return s.c }
+
+// Fresh says that nothing has been read of the stream here, nor written to it.
+func (s *Stream) Fresh() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.local && s.err == nil && s.consumed == 0 && s.finOff() == 0 && !s.writeClosed && !s.readClosed
+}
+
+// Over says that whoever used the stream here is done with it: what is left of it goes by
+// itself.
+func (s *Stream) Over() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err == nil && s.writeClosed && s.readClosed
+}
 
 // Write queues p, blocking while the stream already holds as much unsent as
 // the send buffer allows.
@@ -106,8 +124,10 @@ func (s *Stream) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(p) > 0 {
-		for s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer {
+		halted := s.c.halted.Load()
+		for s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer && !halted {
 			s.cond.Wait()
+			halted = s.c.halted.Load()
 		}
 		if s.err != nil {
 			return n, s.err
@@ -116,7 +136,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 			return n, net.ErrClosed
 		}
 		take := s.c.cfg.SendBuffer - s.sendQ.len()
-		if take > len(p) {
+		if take > len(p) || halted { // all of it: whoever writes is to stop
 			take = len(p)
 		}
 		had := s.sendQ.len()
@@ -161,8 +181,13 @@ func (s *Stream) WaitRead() bool {
 
 // waitRead waits until there is something to read, or returns why there will be nothing.
 func (s *Stream) waitRead() error {
+	if s.c.halted.Load() {
+		return ErrHalted
+	}
 	for s.readQ.len() == 0 {
 		switch {
+		case s.c.halted.Load():
+			return ErrHalted
 		case s.finRecv && s.recvNext >= s.recvFinOff:
 			return io.EOF
 		case s.err != nil:
@@ -229,6 +254,7 @@ func (s *Stream) Cut() {
 	if s.err == nil {
 		s.err = ErrReset
 	}
+	s.fragments = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	s.c.signal()

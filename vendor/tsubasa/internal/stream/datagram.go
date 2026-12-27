@@ -19,7 +19,9 @@ import (
 // than fight over it. One that is lost is rebuilt from repairs, or asked for
 // while it is of use (brief.go); to a peer that does not read stripes of
 // datagrams it goes once, in a stripe with whatever else goes, and is
-// rebuilt from that stripe's repairs or not at all. Datagrams wait to go a
+// rebuilt from that stripe's repairs or not at all. (All of that where the
+// tunnel does not carry it as a packet of its own, which is better:
+// Config.Datagrams.) Datagrams wait to go a
 // short while only: past datagramMaxAge, or with the queue full, the oldest
 // are dropped, which tells a sender with congestion control of its own (QUIC)
 // to slow down, as a short queue in a router would.
@@ -38,7 +40,8 @@ const (
 	maxAssemblies         = 64
 
 	maxDatagramsOut  = 64                    // queued to go, all streams together
-	maxDatagramsIn   = 64                    // arrived and unread, each stream
+	maxDatagramsIn   = 4 << 20               // bytes arrived and unread, each stream: as much as a socket has room for
+	maxDatagramsYet  = 128 << 10             // and before anybody has asked for one
 	datagramMaxAge   = 50 * time.Millisecond // queued longer than this, a datagram is dropped
 	datagramOverhead = 64                    // packet number, frame header and a short report beside it, at most
 )
@@ -49,17 +52,22 @@ type outDatagram struct {
 	at time.Time
 }
 
-// MaxDatagram is the most a datagram may hold now.
+// MaxDatagram is the most a datagram may hold: as much whether or not the tunnel has a report
+// to go behind a packet, for who sends them has found out how long they may be.
 func (c *Conn) MaxDatagram() int { return c.cfg.MaxPacket() - datagramOverhead }
 
-// SendDatagram queues p to go to the peer on the stream.
+// MaxDatagram is Conn.MaxDatagram of the stream's.
+func (s *Stream) MaxDatagram() int { return s.c.MaxDatagram() }
+
+// SendDatagram queues p to go to the peer on the stream once, in one packet.
 // It returns at once; a datagram that cannot go soon enough is dropped.
-func (s *Stream) SendDatagram(p []byte) error {
+func (s *Stream) SendDatagram(p []byte) error { return s.SendDatagrams([][]byte{p}) }
+
+// SendDatagrams is SendDatagram of several. Of those too long for a packet it says so, and
+// sends the rest.
+func (s *Stream) SendDatagrams(ps [][]byte) error {
 	c := s.c
 	wire := c.MaxDatagram()
-	if !c.cfg.UDPEx && len(p) > wire {
-		return ErrDatagramTooLarge
-	}
 	s.mu.Lock()
 	err := s.err
 	gone := s.resetSent || s.resetRecv || s.writeClosed
@@ -74,53 +82,103 @@ func (s *Stream) SendDatagram(p []byte) error {
 	if gone {
 		return net.ErrClosed
 	}
-	piece := wire - fragmentHeader
-	count := 1
-	if c.cfg.UDPEx {
-		if len(p) > limit || wire < 1 {
-			return ErrDatagramTooLarge
+	if !c.cfg.UDPEx {
+		if c.cfg.Datagrams != nil && c.cfg.Datagrams(s.id, ps) {
+			c.mu.Lock()
+			c.dgSent += uint64(len(ps))
+			c.mu.Unlock()
+			return nil
 		}
-		if len(p) > wire-1 {
-			if piece <= 0 {
-				return ErrDatagramTooLarge
-			}
-			count = (len(p) + piece - 1) / piece
-			if count > maxDatagramsOut {
-				return ErrDatagramTooLarge
-			}
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return ErrClosed
 		}
+		for _, p := range ps {
+			if len(p) > wire {
+				err = ErrDatagramTooLarge
+				continue
+			}
+			if len(c.dgOut) >= maxDatagramsOut {
+				c.dgOut[0] = outDatagram{}
+				c.dgOut = c.dgOut[1:]
+				c.dgDropped++
+			}
+			c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), time.Now()})
+			c.dgWait.Store(true)
+		}
+		c.mu.Unlock()
+		c.signal()
+		return err
 	}
+	piece := wire - fragmentHeader
+	var frames [][]byte
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return ErrClosed
 	}
-	if shed := len(c.dgOut) + count - maxDatagramsOut; shed > 0 {
-		clear(c.dgOut[:shed])
-		c.dgOut = c.dgOut[shed:]
-		c.dgDropped += uint64(shed)
-	}
-	now := time.Now()
-	switch {
-	case !c.cfg.UDPEx:
-		c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), now})
-	case count == 1:
-		c.dgOut = append(c.dgOut, outDatagram{s, append([]byte{datagramSingle}, p...), now})
-	default:
+	for _, p := range ps {
+		if len(p) > limit || wire < 1 {
+			err = ErrDatagramTooLarge
+			continue
+		}
+		if len(p) <= wire-1 {
+			frames = append(frames, append([]byte{datagramSingle}, p...))
+			continue
+		}
+		if piece <= 0 {
+			err = ErrDatagramTooLarge
+			continue
+		}
+		count := (len(p) + piece - 1) / piece
+		if count > maxDatagramsOut {
+			err = ErrDatagramTooLarge
+			continue
+		}
 		c.dgNext++
+		id := c.dgNext
 		for i, offset := 0, 0; offset < len(p); i, offset = i+1, offset+piece {
 			chunk := p[offset:min(offset+piece, len(p))]
 			frame := make([]byte, fragmentHeader+len(chunk))
 			frame[0], frame[3], frame[4] = datagramFragment, byte(i), byte(count)
-			binary.BigEndian.PutUint16(frame[1:3], c.dgNext)
+			binary.BigEndian.PutUint16(frame[1:3], id)
 			copy(frame[fragmentHeader:], chunk)
-			c.dgOut = append(c.dgOut, outDatagram{s, frame, now})
+			frames = append(frames, frame)
 		}
+	}
+	c.mu.Unlock()
+	if len(frames) == 0 {
+		return err
+	}
+	if c.cfg.Datagrams != nil && c.cfg.Datagrams(s.id, frames) {
+		c.mu.Lock()
+		c.dgSent += uint64(len(frames))
+		c.mu.Unlock()
+		return err
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	if len(frames) > maxDatagramsOut {
+		c.dgDropped += uint64(len(frames) - maxDatagramsOut)
+		frames = frames[len(frames)-maxDatagramsOut:]
+	}
+	if shed := len(c.dgOut) + len(frames) - maxDatagramsOut; shed > 0 {
+		clear(c.dgOut[:shed])
+		c.dgOut = c.dgOut[shed:]
+		c.dgDropped += uint64(shed)
+	}
+	for _, frame := range frames {
+		c.dgOut = append(c.dgOut, outDatagram{s, frame, now})
 	}
 	c.dgWait.Store(true)
 	c.mu.Unlock()
 	c.signal()
-	return nil
+	return err
 }
 
 func (s *Stream) UDPEx() bool { return s.c.cfg.UDPEx }
@@ -130,6 +188,19 @@ type datagramAssembly struct {
 	chunks [][]byte
 	size   int
 	left   int
+}
+
+// Datagram takes a datagram of the stream so numbered, that came by itself (Config.Datagrams) or in
+// a packet of the connection's. It may be there before the stream is opened. p is the connection's
+// from here on.
+func (c *Conn) Datagram(stream uint64, p []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s, _ := c.peerStreamLocked(stream); s != nil {
+		if c.dgRecv++; s.receiveDatagram(p, time.Now()) {
+			c.dgOverrun++
+		}
+	}
 }
 
 // Concord: reassemble only within the wire's bounded completion window.
@@ -144,8 +215,6 @@ func (s *Stream) receiveDatagram(p []byte, now time.Time) bool {
 		if p == nil {
 			return false
 		}
-	} else {
-		p = append([]byte(nil), p...)
 	}
 	return s.deliverDatagram(p)
 }
@@ -212,38 +281,62 @@ func (s *Stream) decodeDatagram(p []byte, now time.Time) []byte {
 func (s *Stream) ReadDatagram() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for {
-		if len(s.dgIn) > 0 {
-			p := s.dgIn[0]
-			s.dgIn[0] = nil
-			s.dgIn = s.dgIn[1:]
-			return p, nil
-		}
-		if s.finRecv {
-			return nil, io.EOF
-		}
-		if s.err != nil {
-			return nil, s.err
-		}
-		if s.readClosed {
-			return nil, net.ErrClosed
-		}
-		if !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline) {
-			return nil, os.ErrDeadlineExceeded
+	s.dgRead = true
+	if err := s.waitDatagram(); err != nil {
+		return nil, err
+	}
+	return s.nextDatagram(), nil
+}
+
+// WaitDatagram returns once a ReadDatagram would not wait.
+func (s *Stream) WaitDatagram() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.waitDatagram()
+}
+
+// waitDatagram waits until there is one, or an error in the place of any more (mu).
+func (s *Stream) waitDatagram() error {
+	if s.c.halted.Load() {
+		return ErrHalted
+	}
+	for len(s.dgIn) == 0 {
+		switch {
+		case s.c.halted.Load():
+			return ErrHalted
+		case s.finRecv:
+			return io.EOF
+		case s.err != nil:
+			return s.err
+		case s.readClosed:
+			return net.ErrClosed
+		case !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline):
+			return os.ErrDeadlineExceeded
 		}
 		s.cond.Wait()
 	}
+	return nil
 }
 
-// pushDatagram keeps a datagram that arrived, dropping the oldest unread one
-// when the stream holds maxDatagramsIn.
+// nextDatagram takes the oldest unread one. The caller holds s.mu.
+func (s *Stream) nextDatagram() (p []byte) {
+	p, s.dgIn[0] = s.dgIn[0], nil
+	s.dgIn = s.dgIn[1:]
+	s.dgHeld -= len(p)
+	return p
+}
+
+// deliverDatagram keeps a datagram that arrived, dropping the oldest unread ones
+// when the stream holds as many as it may. Caller holds s.mu.
 func (s *Stream) deliverDatagram(p []byte) (overrun bool) {
-	if len(s.dgIn) >= maxDatagramsIn {
-		s.dgIn[0] = nil
-		s.dgIn = s.dgIn[1:]
-		overrun = true
+	most := maxDatagramsYet
+	if s.dgRead {
+		most = maxDatagramsIn
 	}
 	s.dgIn = append(s.dgIn, p)
+	for s.dgHeld += len(p); s.dgHeld > most; overrun = true {
+		s.nextDatagram()
+	}
 	s.cond.Broadcast()
 	return overrun
 }
@@ -293,8 +386,8 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 		}
 		nb := appendDatagram(b, d.s.id, d.b)
 		if len(nb) > maxPacket {
-			if c.headLen+len(nb)-len(b) > maxPacket {
-				// A packet with nothing else in it cannot hold it either.
+			if c.headLen+len(nb)-len(b) > maxPacket+c.left {
+				// A packet with nothing else in it, nor behind it, cannot hold it either.
 				c.dgOut[0] = outDatagram{}
 				c.dgOut = c.dgOut[1:]
 				c.dgDropped++
