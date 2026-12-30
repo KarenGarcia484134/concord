@@ -9,7 +9,10 @@ For code:
   leaves it for the next.
 - A change that claims speed comes with the benchmark and the processor it ran
   on; one that fixes a fault comes with a test that fails without it.
-- `go vet ./...` and `go test ./...` pass.
+- `go vet ./...` and `go test ./...` pass. The tests here are a few of those there
+  are: the keys, what is on the wire, one run of each layer. The author has the
+  others, and runs them on what comes in. A test that you add is short, and goes
+  into a file that is there.
 - A test listens on the loopback and nowhere else. On any other address the
   system's firewall asks whoever is at the screen whether to allow it, and
   asks again for every new test binary. `go run ./tools/bindcheck` names the

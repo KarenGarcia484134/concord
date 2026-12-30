@@ -132,7 +132,7 @@ func prometheus(s relay.Stats, hs []link.HopStatus) string {
 	g("rtt_ms", "last measured RTT in milliseconds", ms(s.LastRTT))
 	g("min_rtt_ms", "minimum observed RTT in milliseconds", ms(s.MinRTT))
 	g("btlbw_mbps", "estimated bottleneck bandwidth in Mbit/s", mbps(s.BtlBw))
-	g("loss_ratio", "channel loss ratio 0..1 (after FEC: residual)", s.Loss)
+	g("loss_ratio", "what the line loses, 0..1, before any of it is repaired", s.Loss)
 	g("max_wire", "current max wire payload bytes", float64(s.MaxWire))
 	g("window_lo", "drop window low edge (wire bytes)", float64(s.Window.Lo))
 	g("window_hi", "drop window high edge (wire bytes)", float64(s.Window.Hi))

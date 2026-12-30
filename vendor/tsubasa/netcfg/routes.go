@@ -4,6 +4,7 @@ package netcfg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -20,17 +21,20 @@ import (
 // That gateway changes: a cable is pulled and Wi-Fi takes over, a laptop joins another network. The
 // system takes the routes of an interface that goes down with it, and leaves others to lead to a
 // gateway that is not there. So as soon as it says that the way out is another, what leads outside
-// is made again by that; what leads into the tunnel stays, and nothing gets past it meanwhile.
+// is made again by that; what leads into the tunnel stays, and nothing gets past it meanwhile. Nor
+// does it by a route that the network brings (around).
 type Routes struct {
-	t    *routeTable
-	mu   sync.Mutex
-	out  [2]routeSpec              // the way out for IPv4 and for IPv6: prefix left empty, all of it while there was none
-	by   atomic.Pointer[routeSpec] // IPv4's, to be asked at any time
-	sets [2][]routesOut            // what goes by them
-	sign [2]netip.Addr             // an address that is outside by one of ours: without it, it is inside
-	host *HostRoutes               // Hosts
-	stop context.CancelFunc
-	done chan struct{}
+	t      *routeTable
+	past   *around
+	mu     sync.Mutex
+	out    [2]routeSpec              // the way out for IPv4 and for IPv6: prefix left empty, all of it while there was none
+	by     atomic.Pointer[routeSpec] // IPv4's, to be asked at any time
+	sets   [2][]routesOut            // what goes by them
+	host   *HostRoutes               // Hosts
+	split  [2]*routeSet              // Split's, and what goes outside by them beside its servers
+	beside [2][]string
+	stop   context.CancelFunc
+	done   chan struct{}
 }
 
 // routesOut are routes of which some lead outside: lay has them do that by out.
@@ -46,11 +50,14 @@ type routeTable struct {
 	snapshot  func() (map[routeSpec]bool, error)
 	write     func([]routeChange) error // in order, going on past one that fails
 	add       func(routeSpec) (existed bool, err error)
-	del       func(routeSpec) error           // one that is gone is no error
-	reach     func(servers []string) []string // those that a route can lead to, nil: all
-	inside    func(netip.Addr) bool           // whether what is sent there goes into the tunnel, or nowhere
-	several   bool                            // a network may have a route by each interface
-	dir       string                          // where the journals are, "" for none
+	del       func(routeSpec) error                                                                       // one that is gone is no error
+	leave     func(by any, want []routeSpec)                                                              // around.leave, nil: none is there
+	reach     func(servers []string) []string                                                             // those that a route can lead to, nil: all
+	inside    func(netip.Addr) bool                                                                       // whether what is sent there goes into the tunnel, or nowhere
+	several   bool                                                                                        // a network may have a route by each interface
+	given     func() (map[routeSpec]bool, error)                                                          // of those in it, what somebody gave the system; nil: all
+	hear      func(each func(p netip.Prefix, byGateway bool), lost func()) (func(context.Context), error) // of routes that come
+	dir       string                                                                                      // where the journals are, "" for none
 	boot      int64
 }
 
@@ -68,12 +75,14 @@ func NewRoutes(tunName string) (*Routes, error) {
 	own := addrsOf(tunName) // once: a system can take its time over that
 	t.name, t.inside = tunName, func(a netip.Addr) bool { return leavesFrom(own, a) }
 	t.dir, t.boot = journalDir()
+	t.hear = hearRoutes
 	return newRoutes(t, Changes), nil
 }
 
 func newRoutes(t *routeTable, changes func(context.Context) <-chan struct{}) *Routes {
 	ctx, stop := context.WithCancel(context.Background())
-	r := &Routes{t: t, stop: stop, done: make(chan struct{})}
+	past := newAround(t)
+	r := &Routes{t: past.known(t), past: past, stop: stop, done: make(chan struct{})}
 	news := changes(ctx)
 	r.look()
 	go func() {
@@ -100,7 +109,7 @@ func (r *Routes) look() {
 			continue // there is none just now: the system says when there is
 		}
 		out := routeSpec{iface: iface, gateway: gw}
-		if out == was && (!r.sign[v6].IsValid() || !r.t.inside(r.sign[v6])) {
+		if sign := r.sign(v6); out == was && (!sign.IsValid() || !r.t.inside(sign)) && !r.unanswered(v6) {
 			continue
 		}
 		if r.out[v6] = out; v6 == 0 {
@@ -121,6 +130,23 @@ func (r *Routes) look() {
 			}
 		}
 	}
+}
+
+// sign is an address that is outside by one of ours: without that, it is inside.
+func (r *Routes) sign(v6 int) netip.Addr {
+	for _, s := range r.sets[v6] {
+		if s, ok := s.(*routeSet); ok {
+			if i := slices.IndexFunc(s.mine, func(m routeSpec) bool { return m.iface != r.t.tun }); i >= 0 {
+				return netip.MustParsePrefix(s.mine[i].prefix).Addr()
+			}
+		}
+	}
+	return netip.Addr{}
+}
+
+// unanswered is whether AnswerBack's way out has gone.
+func (r *Routes) unanswered(v6 int) bool {
+	return slices.ContainsFunc(r.sets[v6], func(s routesOut) bool { a, ok := s.(interface{ gone() bool }); return ok && a.gone() })
 }
 
 // Out is the way out of this machine for IPv4, empty for none: the interface, on Windows its index,
@@ -146,7 +172,9 @@ func (r *Routes) Into(cidrs []string, servers []*net.UDPAddr) error {
 	for v6, f := range [2][2][]string{{inside4, servers4}, {inside6, servers6}} {
 		pins, err := pinsFor(f[0], f[1])
 		if err == nil {
-			err = r.put(v6, f[0], r.reached(pins))
+			r.mu.Lock()
+			_, err = r.put(v6, f[0], r.reached(pins), new([]string))
+			r.mu.Unlock()
 		}
 		if err != nil {
 			r.Close()
@@ -168,13 +196,66 @@ func (r *Routes) Split(direct []string, servers []*net.UDPAddr) error {
 	if err != nil {
 		return err
 	}
-	if err = r.put(0, []string{"0.0.0.0/0"}, append(r.reached(servers4), direct...)); err == nil {
-		err = r.put(1, nil, r.reached(servers6))
+	r.mu.Lock()
+	r.beside[0] = direct
+	if r.split[0], err = r.put(0, []string{"0.0.0.0/0"}, r.reached(servers4), &r.beside[0]); err == nil {
+		err = r.again(1, append(r.beside[1], r.reached(servers6)...))
 	}
+	r.mu.Unlock()
 	if err != nil {
 		r.Close()
 	}
 	return err
+}
+
+// Direct has other networks go outside in place of those that Split was given: one that is not
+// among them any more goes into the tunnel.
+func (r *Routes) Direct(direct []string) error {
+	direct, err := normalizeIPv4CIDRs(direct)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.again(0, direct)
+}
+
+// Keep has one more server stay outside.
+func (r *Routes) Keep(server netip.Addr) error {
+	if server.Is4() {
+		if err := r.Hosts().Set(server, false); !errors.Is(err, ErrHostRouteTaken) { // one that is there leads outside too
+			return err
+		}
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.again(1, append(r.beside[1], netip.PrefixFrom(server, 128).String()))
+}
+
+// again has beside be what goes outside besides Split's servers. (mu)
+func (r *Routes) again(v6 int, beside []string) (err error) {
+	r.beside[v6] = beside
+	s := r.split[v6]
+	if s == nil {
+		r.split[v6], err = r.put(v6, nil, nil, &r.beside[v6])
+		return err
+	}
+	if err = r.goesOut(v6, v6*len(beside)); err == nil {
+		_, err = s.lay(r.out[v6])
+	}
+	r.past.again()
+	return err
+}
+
+// goesOut says why nothing can go outside, if servers are to: of IPv6 there is nothing else beside. What goes
+// direct of IPv4 does so once there is a way out (look), and into the tunnel until then.
+func (r *Routes) goesOut(v6, servers int) error {
+	if servers == 0 || r.out[v6].iface != "" {
+		return nil
+	}
+	_, _, err := r.t.out(v6 == 1)
+	return fmt.Errorf("the tunnel's servers have to stay outside it, and this machine has no way out for IPv%d: %v", 4+2*v6, err)
 }
 
 func (r *Routes) reached(servers []string) []string {
@@ -184,19 +265,20 @@ func (r *Routes) reached(servers []string) []string {
 	return servers
 }
 
-// put leads the networks inside, of one family, into the tunnel, and outside by the way out.
-func (r *Routes) put(v6 int, inside, outside []string) error {
-	if len(inside)+len(outside) == 0 {
-		return nil
+// put leads the networks inside, of one family, into the tunnel, and outside by the way out, with
+// what is in beside by the time. (mu)
+func (r *Routes) put(v6 int, inside, outside []string, beside *[]string) (*routeSet, error) {
+	if len(inside)+len(outside)+len(*beside) == 0 {
+		return nil, nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(outside) > 0 && r.out[v6].iface == "" {
-		_, _, err := r.t.out(v6 == 1)
-		return fmt.Errorf("the tunnel's servers have to stay outside it, and this machine has no way out for IPv%d: %v", 4+2*v6, err)
+	if err := r.goesOut(v6, len(outside)+v6*len(*beside)); err != nil {
+		return nil, err
 	}
 	s := newRouteSet(r.t, [2]string{"routes", "routes6"}[v6], func(out routeSpec) []routeSpec {
-		return tunnelRouteSpecs(inside, outside, r.t.tun, out.iface, out.gateway)
+		if out.iface == "" {
+			return tunnelRouteSpecs(inside, nil, r.t.tun, "", "")
+		}
+		return tunnelRouteSpecs(inside, slices.Concat(outside, *beside), r.t.tun, out.iface, out.gateway)
 	})
 	s.beside = r.t.several
 	taken, err := s.lay(r.out[v6])
@@ -205,13 +287,20 @@ func (r *Routes) put(v6 int, inside, outside []string) error {
 	}
 	if err != nil {
 		s.Close()
-		return err
+		return nil, err
 	}
 	r.sets[v6] = append(r.sets[v6], s)
-	if len(outside) > 0 {
-		r.sign[v6] = netip.MustParsePrefix(outside[0]).Addr()
+	r.past.again() // there may be some already that lead around these
+	return s, nil
+}
+
+// SinkIPv6 is the function of that name, for this tunnel.
+func (r *Routes) SinkIPv6() (undo func(), err error) {
+	if undo, err = SinkIPv6(r.t.name); err == nil {
+		r.past.note(routeChange{routeSpec{prefix: GlobalIPv6, iface: r.t.tun}, false})
+		r.past.again()
 	}
-	return nil
+	return undo, err
 }
 
 // Hosts are the routes for single addresses beside these.
@@ -238,6 +327,7 @@ func (r *Routes) Ranges() *RangeRoutes {
 func (r *Routes) Close() {
 	r.stop()
 	<-r.done
+	r.past.Close()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for v6, sets := range r.sets {

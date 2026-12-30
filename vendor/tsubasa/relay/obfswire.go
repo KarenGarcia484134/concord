@@ -48,7 +48,7 @@ type shapedWire struct {
 }
 
 // shapePool is where a datagram is wrapped on its way out.
-var shapePool = sync.Pool{New: func() any { b := make([]byte, wrapRoom+maxDatagram); return &b }}
+var shapePool = sync.Pool{New: func() any { b := make([]byte, wrapRoom+usualDatagram); return &b }}
 
 // Read reads into p and unwraps there: several goroutines may read one wire (pumpWire
 // and drainOld while a session is made in another's place), each with a p of its own.
@@ -67,6 +67,9 @@ func (w *shapedWire) Read(p []byte) (int, error) {
 func (w *shapedWire) Write(p []byte) (int, error) {
 	bp := shapePool.Get().(*[]byte)
 	defer shapePool.Put(bp)
+	if len(*bp) < wrapRoom+len(p) {
+		*bp = make([]byte, wrapRoom+maxDatagram)
+	}
 	b := (*bp)[:wrapRoom+copy((*bp)[wrapRoom:], p)]
 	if _, err := w.c.Write(w.s.WrapIn(b, wrapRoom)); err != nil {
 		return 0, err

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/mlkem"
 	"errors"
+	"math"
 	mrand "math/rand/v2"
 	"net/netip"
 	"sync"
@@ -22,14 +23,22 @@ import (
 // session has the keys that a hybrid handshake gives, after one round trip, and in the place
 // of a datagram that is lost another does as well.
 //
+// Where datagrams of ThirdMost bytes are known to pass, and the responder to read them (CapThirds),
+// the key goes in thirds: any three of the datagrams that come make it, where of the others eight to ten are
+// needed. The burst is of half as many beats, as many bytes in all, and one round trip is enough as often or
+// oftener, whatever is lost.
+//
 // A responder that knows nothing of pieces takes the first init for one without, and the
 // others for the same again. Its response has none, and the exchange follows (link/pq.go).
 const (
 	piecesLeast = 8 // a key is cut in so many, or up to piecesMost, drawn: a bigger piece would not fit (HSMax)
 	piecesMost  = 10
+	thirds      = 3
+	thirdSpread = 64  // the length of a third's datagram is drawn from so many
+	ThirdMost   = 600 // and is less than this, the outer obfuscation with it
 
 	pieceHead   = 4  // type and length of the field, n, which of them
-	answeredFor = 30 // seconds that a responder keeps what it takes to answer once more
+	answeredFor = 30 // seconds that a responder keeps, at the least, what it takes to answer once more
 )
 
 // ErrMore is a piece that was taken, of a handshake that is not whole yet or has been already.
@@ -54,11 +63,17 @@ func cutIn(v []byte, n int) *cut {
 
 // room is how much of a plaintext a piece takes; nothing if there is none to go.
 func (c *cut) room() int {
-	if c == nil {
+	switch {
+	case c == nil:
 		return 0
+	case c.long():
+		return pieceHead + 1 + c.b.E() // the 0 that ends the fields, too
 	}
 	return pieceHead + c.b.E()
 }
+
+// long says whether the pieces are longer than a field can be.
+func (c *cut) long() bool { return 2+c.b.E() > math.MaxUint8 }
 
 // put writes the next piece as a field: first those the value is cut in, then sums of them.
 func (c *cut) put(b []byte) {
@@ -73,8 +88,36 @@ func (c *cut) put(b []byte) {
 	} else {
 		_, p = c.b.Repair(i - n)
 	}
+	if c.long() {
+		b[0], b[1], b[2], b[3] = fieldLongPiece, 2, byte(n), byte(i)
+		copy(b[len(b)-len(p):], p)
+		return
+	}
 	b[0], b[1], b[2], b[3] = fieldPiece, byte(2+len(p)), byte(n), byte(i)
 	copy(b[pieceHead:], p)
+}
+
+// pieceIn is the piece of a value of size bytes that comes with fields, in the form of a fieldPiece's
+// value; nil if there is none.
+func pieceIn(fields []byte, size int) []byte {
+	h := field(fields, fieldLongPiece)
+	if len(h) != 2 || h[0] == 0 {
+		return field(fields, fieldPiece)
+	}
+	n := pieceLen(size, int(h[0]), int(h[1]))
+	if n > len(fields) {
+		return nil
+	}
+	return append(bytes.Clone(h), fields[len(fields)-n:]...)
+}
+
+// pieceLen is how long piece i is of a value of size bytes that is cut in n.
+func pieceLen(size, n, i int) int {
+	each := (size + n - 1) / n
+	if i >= n {
+		each += 2 // a sum has the length in front
+	}
+	return each
 }
 
 // pieces is a value of size bytes, as it comes.
@@ -91,15 +134,10 @@ func (p *pieces) add(v []byte) bool {
 		return false
 	}
 	n, i := int(v[0]), int(v[1])
-	each := (p.size + n - 1) / n
 	if p.have == nil {
 		p.have = make([][]byte, n)
 	}
-	want := each
-	if i >= n {
-		want += 2 // a sum has the length in front
-	}
-	if n != len(p.have) || len(v)-2 != want || p.had[i/64]>>(i%64)&1 != 0 {
+	if n != len(p.have) || len(v)-2 != pieceLen(p.size, n, i) || p.had[i/64]>>(i%64)&1 != 0 {
 		return false
 	}
 	p.had[i/64] |= 1 << (i % 64)
@@ -131,16 +169,24 @@ func (p *pieces) whole() []byte {
 	return v[:p.size]
 }
 
-// InPieces has the handshake bring post-quantum keys with it, before the first Hello.
-func (i *Initiator) InPieces() error {
+// InPieces has the handshake bring post-quantum keys with it, before the first Hello: in thirds,
+// if those are known to pass and to be read.
+func (i *Initiator) InPieces(inThirds bool) error {
 	dk, err := mlkem.GenerateKey768()
 	if err != nil {
 		return err
 	}
 	i.dk, i.ek = dk, dk.EncapsulationKey().Bytes()
-	i.out = cutIn(i.ek, piecesLeast+mrand.IntN(piecesMost-piecesLeast+1))
+	n := piecesLeast + mrand.IntN(piecesMost-piecesLeast+1)
+	if inThirds {
+		n = thirds
+	}
+	i.out = cutIn(i.ek, n)
 	return nil
 }
+
+// Thirds says whether it is in thirds.
+func (i *Initiator) Thirds() bool { return i.Pieces() == thirds }
 
 // Pieces is how many Hellos it takes, each another datagram, to have the responder answer.
 func (i *Initiator) Pieces() int {

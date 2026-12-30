@@ -47,7 +47,7 @@ func NewPacketClient(app PacketIO, servers []*net.UDPAddr, cfg Config, keepalive
 	if _, ok := app.(barePort); ok {
 		cfg.bare = true // it carries for others: what they send bare goes on bare (carry.go)
 	}
-	return &Client{app: app, servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf(), silence: make(chan *link.Link, 1)}
+	return newClient(app, cloneServers(servers), cfg, keepalive)
 }
 
 // Transport is a tunnel's client as the control plane drives it: a *Client, or what has

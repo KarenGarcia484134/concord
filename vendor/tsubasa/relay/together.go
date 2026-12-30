@@ -29,7 +29,7 @@ func (s *Server) together() *together {
 	if t, ok := s.sends.Get().(*together); ok {
 		return t
 	}
-	return &together{s: s, w: newBatchWriter(s.conn)}
+	return &together{s: s, w: newBatchWriter(s.conn, s.joins)}
 }
 
 // add takes sealed datagrams for ss's client.
@@ -54,6 +54,31 @@ func (t *together) put(ss *serverSession, w []byte, peer *net.UDPAddr) {
 		return
 	}
 	t.wires, t.addrs, t.links = append(t.wires, w), append(t.addrs, to), append(t.links, ss.link)
+}
+
+// run has what is sealed for ss's client go as one burst, behind what there is. Each beat is behind wrapRoom
+// bytes, and all of that is run's to write over.
+func (t *together) run(ss *serverSession, ws [][]byte) {
+	peer, _ := ss.snapshot()
+	if len(ws) == 0 || peer == nil || ss.resting() {
+		return
+	}
+	ask := t.s.joins.try(ss.link, ws, t.s.cfg.logf)
+	for _, w := range ws {
+		to := ss.leaving(w[wrapRoom:], peer)
+		if _, way := wayOf(to); way {
+			_, _ = t.s.putAs(ss, w[wrapRoom:], to, false)
+			continue
+		}
+		w = ss.shaper(t.s.underTCP(to)).WrapIn(w, wrapRoom)
+		t.wires, t.addrs, t.links = append(t.wires, w), append(t.addrs, to), append(t.links, ss.link)
+	}
+	t.apart = t.apart || !ss.link.PeerAnnounced(crypto.Cap312)
+	t.flush()
+	t.s.joins.done()
+	if ask != nil {
+		_, _ = t.s.writeTo(ss, ask, peer)
+	}
 }
 
 func (t *together) flush() {

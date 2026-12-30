@@ -43,6 +43,10 @@ type Peer struct {
 	// address: its inner packets are refused, and it is served streams alone
 	// (Config.Streams).
 	StreamsOnly bool
+	// To, if set, is the name of another node of the server's network (Config.Mesh): the
+	// client is that one's, where it has a password of its own, and what it sends goes on
+	// there as it is (onward.go). It has nothing of this server.
+	To string
 
 	node mesh.ID // the key is a node's (Mesh)
 }
@@ -63,6 +67,7 @@ type serverKey struct {
 	allowed []netip.Prefix // inner addresses the key is bound to; nil: any not held by a peer
 	refuse  string         // non-empty: handshakes under this key are refused, with this reason
 	streams bool           // streams only: no inner address, and no inner packet taken
+	to      string         // the client goes on to the node of the name (Peer.To)
 	node    mesh.ID        // a node's
 	at      int            // its place in the ring
 
@@ -93,59 +98,67 @@ type keyring struct {
 	refused eventLog // handshakes under a refused key
 	unowned eventLog // inner packets from addresses the sender does not hold
 
-	gate   trialGate // bounds the time spent trying keys on what authenticates under none
+	gate   trialGate // bounds the time spent on what comes from no client
 	failed eventLog  // handshakes that did not complete
 }
 
-// trialGate bounds the time a server spends trying its keys on datagrams that
-// turn out to authenticate under none of them. A datagram from an address the
-// server has no session with says nothing about which key it was made under, so
-// every key is tried, and anyone can send such datagrams: with a hundred keys
-// each costs a tenth of a millisecond, and a few megabits of them a whole core,
-// taken from the sessions that are up. (Answering only after the sender proved
-// its address, as WireGuard's cookies do, is not open to a server that must stay
-// silent to probes.)
+// trialGate bounds the time a server spends on datagrams that turn out to be no
+// client's. One from an address the server has no session with says nothing
+// about which key it was made under, so every key is tried, and anyone can send
+// such datagrams: with a hundred keys each costs a tenth of a millisecond, and a
+// few megabits of them a whole core, taken from the sessions that are up.
+// (Answering only after the sender proved its address, as WireGuard's cookies do,
+// is not open to a server that must stay silent to probes.)
 //
-// The time such trials may take is a budget: trialBudget per second, refilled
-// continuously, holding at most one second's worth. While it is spent, datagrams
-// that would need the trial are dropped untried. One from an address the server
-// already knows the key for needs no trial of every key, and is never dropped.
+// The time that goes into them is a budget, one part in trialShare of all there is.
+// Each dress that a datagram may come in has credits of its own, as a virtual
+// channel of a link has, so that what strangers send in one does not stand in the
+// way of clients who come in another; and those that are full leave what comes in
+// to the rest. While a dress has none, datagrams in it are dropped untried. One from
+// an address the server already knows the key for needs no trial of every key, and
+// is never dropped.
 type trialGate struct {
 	mu     sync.Mutex
-	credit time.Duration
-	at     time.Time
+	credit [looking + 1]time.Duration
+	at     time.Time // when the last of it came in
 }
 
-// trialBudget is the share of each second that may go into failed key trials: a
-// tenth of one core, which leaves a one-core server nine tenths for its sessions.
-const trialBudget = 100 * time.Millisecond
+const (
+	trialShare = 10                    // which leaves a one-core server nine tenths for its sessions
+	trialBurst = 25 * time.Millisecond // as much as a dress holds: what is spent at once, the sessions wait for
+)
 
-// open reports whether a trial may be made at now.
-func (g *trialGate) open(now time.Time) bool {
+// open reports whether a datagram in a dress may be tried at now.
+func (g *trialGate) open(as dress, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.refill(now)
-	return g.credit > 0
+	return g.credit[as] > 0
 }
 
-// spent records that a trial which authenticated nothing took d.
-func (g *trialGate) spent(d time.Duration, now time.Time) {
+// spent takes the time from start to now, which went into one that was no client's.
+func (g *trialGate) spent(as dress, start, now time.Time) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.refill(now)
-	g.credit -= d
-	g.mu.Unlock()
+	g.credit[as] -= now.Sub(start)
 }
 
+// refill returns credits for the time since it last did, in equal parts to the
+// dresses that are not full (g.mu).
 func (g *trialGate) refill(now time.Time) {
-	if g.at.IsZero() {
-		g.credit = trialBudget
-	} else if dt := now.Sub(g.at); dt > 0 {
-		g.credit += time.Duration(float64(dt) * float64(trialBudget) / float64(time.Second))
-		if g.credit > trialBudget {
-			g.credit = trialBudget
+	more, short := now.Sub(g.at)/trialShare, time.Duration(0)
+	g.at = now
+	for _, c := range g.credit {
+		if c < trialBurst {
+			short++
 		}
 	}
-	g.at = now
+	for i, c := range g.credit {
+		if c < trialBurst {
+			g.credit[i] = min(c+more/short, trialBurst)
+		}
+	}
 }
 
 // errBusy is a handshake dropped untried: see trialGate.
@@ -177,7 +190,7 @@ type shapers struct{ veil, veilTCP, quic, recs wireShaper }
 // newServerKey is the key of a client, or the shared one (name ""), at its
 // place in the ring.
 func newServerKey(cfg Config, p Peer, at int) *serverKey {
-	sk := &serverKey{name: p.Name, psk: p.PSK, refuse: p.Refuse, streams: p.StreamsOnly, node: p.node, since: time.Now(), at: at,
+	sk := &serverKey{name: p.Name, psk: p.PSK, refuse: p.Refuse, streams: p.StreamsOnly || p.To != "", to: p.To, node: p.node, since: time.Now(), at: at,
 		long: shapers{quic: mimic.NewDataShaper(p.PSK, false), recs: mimic.NewRecordShaper(p.PSK)}}
 	cfg.Transport = "udp"
 	sk.long.veil = obfs.New(p.PSK, cfg.obfsMode())
@@ -302,14 +315,17 @@ func (k *keyring) reserve(keys []*serverKey) {
 // key alone) and returns the key it was made under. A handshake under a refused
 // key is reported as a failure, after logging why.
 func (k *keyring) accept(cfg Config, pkt []byte, only int, from *net.UDPAddr) (resp [][]byte, sess *crypto.Session, key *serverKey, err error) {
-	start := time.Now()
-	if only < 0 && !k.gate.open(start) {
-		return nil, nil, nil, errBusy
+	if start := time.Now(); only < 0 {
+		if !k.gate.open(bare, start) {
+			return nil, nil, nil, errBusy
+		}
+		defer func() {
+			if key == nil {
+				k.gate.spent(bare, start, time.Now())
+			}
+		}()
 	}
 	resp, sess, i, err := k.resp.AcceptKey(pkt, only, placeAt(from).Addr())
-	if only < 0 && errors.Is(err, crypto.ErrAuth) {
-		k.gate.spent(time.Since(start), time.Now())
-	}
 	if err != nil {
 		// A response beside the error is for a peer that authenticated, and has its answer
 		// already but for a piece of it (crypto.ErrMore) or cannot be served (no protocol
@@ -335,7 +351,11 @@ func (k *keyring) accept(cfg Config, pkt []byte, only int, from *net.UDPAddr) (r
 // every so often.
 func (k *keyring) noteRefused(cfg Config, key *serverKey, from fmt.Stringer) {
 	if n, due := k.refused.count(time.Now()); due {
-		cfg.logf("refused %d handshake(s), the latest from %v as %s: %s", n, from, key.who(), key.refuse)
+		why := key.refuse
+		if why == "" {
+			why = "it goes on to " + key.to + ", and its link has no via="
+		}
+		cfg.logf("refused %d handshake(s), the latest from %v as %s: %s", n, from, key.who(), why)
 	}
 }
 
@@ -442,6 +462,9 @@ func (c Config) validatePeers() error {
 		if p.StreamsOnly && len(p.AllowedIPs) > 0 {
 			return fmt.Errorf("relay config: peer %q is served streams only and holds inner addresses", p.Name)
 		}
+		if p.To != "" && (p.StreamsOnly || len(p.AllowedIPs) > 0) {
+			return fmt.Errorf("relay config: peer %q goes on to %s, where its inner addresses are said, and has none here", p.Name, p.To)
+		}
 		if p.StreamsOnly && !c.Streams && p.node == (mesh.ID{}) {
 			return fmt.Errorf("relay config: peer %q is served streams only, and the server takes no streams: it could do nothing", p.Name)
 		}
@@ -467,6 +490,16 @@ func (c Config) validatePeers() error {
 					}
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// Onward is whether those of clients who go on to another node (Peer.To) can, from a server that is one, or none.
+func Onward(clients []Peer, isNode bool) error {
+	for _, p := range clients {
+		if p.To != "" && !isNode {
+			return fmt.Errorf("peer %q goes on to %s, and this server is of no network of machines (-mesh)", p.Name, p.To)
 		}
 	}
 	return nil

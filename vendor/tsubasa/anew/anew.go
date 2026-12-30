@@ -31,11 +31,13 @@ import (
 	"github.com/AFK-in-RL/tsubasa/version"
 )
 
-// trialFor is how long that is.
-const trialFor = time.Minute
+const (
+	comesUp  = 2 * time.Minute // at the most, until power-good, which is that a run can be asked (Handle): a busy machine can take most of one over an adapter
+	trialFor = time.Minute     // the watchdog's from then on: whoever is to say that it stays kicks it
+)
 
 // Trial, in its environment, tells a run that it is begun to try what it finds, and until
-// when, as a time in seconds. One begun without it goes back to what was before.
+// when at the latest, as a time in seconds. One begun without it goes back to what was before.
 const Trial = "TSUBASA_TRIAL"
 
 // Starts, where it is set, starts the program at path with env, once this run has ended:
@@ -169,6 +171,9 @@ func (r *Run) Path() string   { return r.path }
 func (r *Run) Self() string   { return r.self }
 func (r *Run) Args() []string { return r.args }
 
+// Age is how long ago it began.
+func (r *Run) Age() time.Duration { return time.Since(r.began).Round(10 * time.Millisecond) }
+
 // Trial is how long it is still on trial, if it is.
 func (r *Run) Trial() (left time.Duration, on bool) {
 	r.mu.Lock()
@@ -177,7 +182,7 @@ func (r *Run) Trial() (left time.Duration, on bool) {
 }
 
 // Try has the program begin again, soon, with text for its configuration, on trial. It
-// says for how long.
+// says for how long at the most.
 func (r *Run) Try(text string) (time.Duration, error) {
 	return r.tries("the settings are others", func() error { return conf.Try(r.path, text) })
 }
@@ -192,9 +197,9 @@ func (r *Run) tries(why string, put func() error) (time.Duration, error) {
 	if err := put(); err != nil {
 		return 0, err
 	}
-	r.trying = strconv.FormatInt(time.Now().Add(trialFor).Unix(), 10)
+	r.trying = strconv.FormatInt(time.Now().Add(comesUp+trialFor).Unix(), 10)
 	r.Soon(why)
-	return trialFor, nil
+	return comesUp + trialFor, nil
 }
 
 // Keep has what is on trial stay.
@@ -285,6 +290,12 @@ func Fatalf(format string, a ...any) {
 // that it is to become that (GET and POST /v1/update), that it stays as it is on trial
 // (POST /v1/settings/keep), and that it is to begin again (POST /v1/restart).
 func (r *Run) Handle(mux *http.ServeMux, more func(about map[string]any)) {
+	r.mu.Lock()
+	if !r.until.IsZero() {
+		r.until = time.Now().Add(trialFor)
+		r.timer.Reset(trialFor)
+	}
+	r.mu.Unlock()
 	mux.HandleFunc("GET /v1/about", func(w http.ResponseWriter, _ *http.Request) {
 		_, on := r.Trial()
 		v := map[string]any{"program": r.program, "version": version.Version, "system": runtime.GOOS + "/" + runtime.GOARCH,
@@ -305,6 +316,7 @@ func (r *Run) Handle(mux *http.ServeMux, more func(about map[string]any)) {
 	})
 	mux.HandleFunc("POST /v1/settings/keep", func(w http.ResponseWriter, _ *http.Request) { Say(w, map[string]any{}, r.Keep()) })
 	mux.HandleFunc("POST /v1/restart", func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{}) // to begin a program can be long on a busy machine
 		err := r.Begins()
 		if err == nil {
 			r.Soon("asked to")

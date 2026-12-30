@@ -156,7 +156,7 @@ func TestPipeline(t *testing.T) {
 	for _, n := range sizes {
 		app := make([]byte, n)
 		rng.Read(app)
-		chunks, err := p.Plan(n)
+		chunks, err := p.Plan(nil, n)
 		if err != nil {
 			t.Fatalf("Plan(%d): %v", n, err)
 		}

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/checksum"
 )
 
 // lan6 keeps the devices that use this machine as their gateway (OnlyLANGateway) from going out beside it. It carries
@@ -310,7 +312,7 @@ func whoHas(own hwAddr, self netip.Addr, dev hwAddr, ip netip.Addr) []byte {
 // ping is the frame of an echo request.
 func ping(own, dev hwAddr, from, to netip.Addr) []byte {
 	ip := slices.Concat([]byte{0x45, 0, 0, 20 + 8, 0, 0, 0, 0, 64, 1, 0, 0}, from.AsSlice(), to.AsSlice())
-	binary.BigEndian.PutUint16(ip[10:], checksum(0, ip))
+	checksum.Header(ip)
 	return slices.Concat(dev[:], own[:], []byte{0x08, 0}, ip, []byte{8, 0, 0xF7, 0xFF, 0, 0, 0, 0})
 }
 
@@ -320,14 +322,6 @@ func icmp6(own, dev hwAddr, src, dst netip.Addr, msg []byte) []byte {
 	f := slices.Concat(dev[:], own[:], head, src.AsSlice(), dst.AsSlice(), msg)
 	icmp := f[14+40:]
 	icmp[2], icmp[3] = 0, 0
-	binary.BigEndian.PutUint16(icmp[2:], checksum(uint32(len(msg)+58), f[14+8:])) // with the addresses, the pseudo-header's
+	binary.BigEndian.PutUint16(icmp[2:], checksum.Of(uint32(len(msg)+58), f[14+8:])) // with the addresses, the pseudo-header's
 	return f
-}
-
-func checksum(sum uint32, b []byte) uint16 {
-	for i, v := range b {
-		sum += uint32(v) << (8 * (^i & 1))
-	}
-	sum = sum>>16 + sum&0xFFFF
-	return ^uint16(sum>>16 + sum)
 }

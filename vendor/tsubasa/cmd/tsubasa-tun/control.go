@@ -7,35 +7,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strings"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/local"
 	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
-// controlListen opens what -control names: a loopback address and port, or
-// unix:PATH, whose file mode says who may use it. Nothing else: the interface
-// changes whom the server serves.
-func controlListen(addr string) (net.Listener, error) {
-	if err := controlAt(addr); err != nil {
-		return nil, err
+// controlListen opens addr (local.Listen). A socket file that this process may not give to who may
+// write the configuration, as under a unit of before, is for the user it runs as and for root.
+func controlListen(addr, config string) (ln net.Listener, where string, err error) {
+	if ln, where, err = local.Listen(addr, config); errors.Is(err, fs.ErrPermission) && config != "" {
+		log.Printf("tsubasa-tun: %v: it is not for who may write %s then, but for root and the user the server runs as", err, config)
+		ln, where, err = local.Listen(addr, "")
 	}
-	path, ok := strings.CutPrefix(addr, "unix:")
-	if !ok {
-		return net.Listen("tcp", addr)
-	}
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-		_ = os.Remove(path) // left by a server that did not get to remove it
-	}
-	return net.Listen("unix", path)
+	return ln, where, err
 }
 
+// controlAt says what is wrong with an address for -control: it is a loopback one, or a
+// socket file.
 func controlAt(addr string) error {
 	if strings.HasPrefix(addr, "unix:") {
 		return nil
@@ -111,6 +107,10 @@ func (c control) handler() http.Handler {
 		writeJSON(w, http.StatusOK, c.mesh.State().View())
 	})
 	mux.HandleFunc("POST /v1/map", func(w http.ResponseWriter, r *http.Request) {
+		if _, afar := relay.AskedBy(r.Context()); afar {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": errNotByWay.Error()})
+			return
+		}
 		var a mesh.Ask
 		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&a)
 		var out mesh.Answer
@@ -126,9 +126,10 @@ func (c control) handler() http.Handler {
 	return mux
 }
 
-// serve answers on ln until ctx ends.
+// serve answers on ln until ctx ends: at an address and port, where anybody on this machine
+// asks, what tells of the clients, and to read again what the -peers file has.
 func (c control) serve(ctx context.Context, ln net.Listener) {
-	srv := &http.Server{Handler: c.handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: local.Guard(c.handler(), "GET /v1/users", "GET /v1/flows", "POST /v1/reload"), ReadHeaderTimeout: 5 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

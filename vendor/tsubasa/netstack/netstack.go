@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Package netstack is the native "direct" data plane for per-app routing. A
-// gVisor userspace TCP/IP stack terminates the direct-bucket flows the router
-// hands it (via Inject), then re-dials the real destination on a socket pinned
-// to the physical NIC — bypassing the TUN — and splices bytes both ways.
+// Package netstack ends connections of an adapter here and opens each again by a Dialer. A
+// gVisor userspace TCP/IP stack terminates the flows that a router hands it
+// (via Inject), dials the real destination, and splices bytes both ways.
 //
-// Only direct flows ever reach this stack: the TUN read loop classifies each
-// packet (internal/approute) and injects only the direct ones here, while
-// proxy/smart flows keep riding the tsubasa tunnel as raw IP (model B). That
-// solves the Windows raw-socket limitation (you cannot send raw TCP there) the
-// usual way: terminate, then dial bound to the interface
-// (IP_UNICAST_IF on Windows, SO_BINDTODEVICE/SO_MARK on Linux).
+// What goes direct is dialed on a socket pinned to the physical NIC, bypassing
+// the TUN (IP_UNICAST_IF on Windows, SO_BINDTODEVICE/SO_MARK on Linux): raw
+// TCP cannot be sent on Windows. What goes through the tunnel is dialed as a
+// stream, where the exit takes those.
 package netstack
 
 import (
@@ -24,11 +21,11 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/ferry"
+	"github.com/AFK-in-RL/tsubasa/memory"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
-	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
 	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
 	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv6"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
@@ -63,6 +60,22 @@ func Source(ctx context.Context) netip.AddrPort {
 	return src
 }
 
+type sentKey struct{}
+
+// Sent is what the program has sent so far on the TCP connection that a Dialer is asked to open one for, once that is more
+// than so many bytes; it is still to be sent on. nil: nothing more comes, or ctx is over.
+func Sent(ctx context.Context, more int) []byte {
+	if sent, ok := ctx.Value(sentKey{}).(func(context.Context, int) []byte); ok {
+		return sent(ctx, more)
+	}
+	return nil
+}
+
+// Waiter is a Dialer that has some of what it opens wait first, for longer than opening it may take.
+type Waiter interface {
+	Wait(ctx context.Context, network, addr string) error
+}
+
 // Stats are the engine's counters for the control plane.
 type Stats struct {
 	TCP      uint64 `json:"tcp"`
@@ -73,7 +86,7 @@ type Stats struct {
 // Engine is a gVisor netstack that terminates and re-dials direct flows.
 type Engine struct {
 	stack     *stack.Stack
-	ep        *channel.Endpoint
+	ep        *line
 	dialer    Dialer
 	out       func([]byte) error // write a stack-produced packet to the TUN
 	dialTO    time.Duration
@@ -93,7 +106,7 @@ type Engine struct {
 
 // New builds the engine. mtu is the TUN MTU; dialer opens NIC-bound outbound
 // connections; out writes packets the stack produces (e.g. SYN-ACKs, data to
-// the app) back to the TUN.
+// the app) back to the TUN. A packet is out's until it returns.
 func New(mtu uint32, dialer Dialer, out func([]byte) error) (*Engine, error) {
 	if err := validateMTU(mtu); err != nil {
 		return nil, err
@@ -112,7 +125,7 @@ func New(mtu uint32, dialer Dialer, out func([]byte) error) (*Engine, error) {
 			tcp.NewProtocol, udp.NewProtocol,
 		},
 	})
-	ep := channel.New(512, mtu, "")
+	ep := newLine(mtu)
 	keep := false
 	defer func() {
 		if !keep {
@@ -144,15 +157,40 @@ func New(mtu uint32, dialer Dialer, out func([]byte) error) (*Engine, error) {
 		return nil, errf("the wait after a connection", err)
 	}
 
+	window, err := modest(s)
+	if err != nil {
+		return nil, err
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{stack: s, ep: ep, dialer: dialer, out: out, dialTO: 10 * time.Second, ctx: ctx, cancel: cancel}
 
-	tcpFwd := tcp.NewForwarder(s, 0, 2048, e.onTCP)
+	tcpFwd := tcp.NewForwarder(s, window, 2048, e.onTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 	udpFwd := udp.NewForwarder(s, e.onUDP)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 	keep = true
 	return e, nil
+}
+
+// modest has the connections that programs have with s hold little, so that who sends much is under
+// backpressure soon, where memory is short, and returns how much each may be sent at first (0: as the
+// stack has it). A megabyte from the start
+// and four once busy, as they would, is all that there is, for a dozen uploads. Between a program and
+// a stack on its own machine less than a millisecond's traffic is on its way.
+func modest(s *stack.Stack) (window int, err error) {
+	if !memory.Short() {
+		return 0, nil
+	}
+	in := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: 32 << 10, Max: 64 << 10}
+	out := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: 16 << 10, Max: 256 << 10}
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &in); err != nil {
+		return 0, errf("what a connection takes in", err)
+	}
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &out); err != nil {
+		return 0, errf("what a connection gives out", err)
+	}
+	return in.Default, nil
 }
 
 // Inject feeds a raw IP packet (read from the TUN) into the stack. Only direct
@@ -182,21 +220,35 @@ func (e *Engine) inject(pkt []byte) {
 	pkb.DecRef()
 }
 
+// Has reports whether a program's TCP connection from src to dst ends here, and is not over.
+func (e *Engine) Has(src, dst netip.AddrPort) bool {
+	proto := ipv4.ProtocolNumber
+	if dst.Addr().Is6() {
+		proto = ipv6.ProtocolNumber
+	}
+	return e.stack.FindTransportEndpoint(proto, tcp.ProtocolNumber, stack.TransportEndpointID{
+		LocalAddress: tcpip.AddrFromSlice(dst.Addr().AsSlice()), LocalPort: dst.Port(),
+		RemoteAddress: tcpip.AddrFromSlice(src.Addr().AsSlice()), RemotePort: src.Port(),
+	}, nicID) != nil
+}
+
 // Run pumps packets the stack produces out to the TUN until ctx is done. Call
 // it in its own goroutine.
 func (e *Engine) Run(ctx context.Context) {
-	for {
-		pkb := e.ep.ReadContext(ctx)
-		if pkb == nil {
-			return // ctx cancelled
+	var pkt []byte // one after another is put together here: a new one for each was a third of what a download had made
+	e.ep.each(ctx, func(pkb *stack.PacketBuffer) {
+		views, skip := pkb.AsViewList()
+		pkt = pkt[:0]
+		for v := views.Front(); v != nil; v = v.Next() {
+			b := v.AsSlice()
+			n := min(skip, len(b))
+			skip -= n
+			pkt = append(pkt, b[n:]...)
 		}
-		buf := pkb.ToBuffer()
-		if pkt := buf.Flatten(); e.goes(pkt) {
+		if e.goes(pkt) {
 			_ = e.out(pkt)
 		}
-		buf.Release()
-		pkb.DecRef()
-	}
+	})
 }
 
 // DialFrom opens a connection to a program of this machine's, over TCP or UDP, that
@@ -272,6 +324,10 @@ func (e *Engine) Snapshot() Stats {
 }
 
 func (e *Engine) onTCP(r *tcp.ForwarderRequest) {
+	if memory.Full() || !memory.Take(connectionCost) {
+		r.Complete(false) // without a word: the program asks again in a second
+		return
+	}
 	id := r.ID()
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
@@ -283,7 +339,12 @@ func (e *Engine) onTCP(r *tcp.ForwarderRequest) {
 	go e.relay("tcp", overTCP(&wq, ep), id)
 }
 
+const connectionCost = 64 << 10 // what a program's connection takes, with nothing on its way yet
+
 func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
+	if memory.Full() || !memory.Take(connectionCost) {
+		return true // as lost
+	}
 	id := r.ID()
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
@@ -310,7 +371,15 @@ func (e *Engine) relay(network string, app net.Conn, id stack.TransportEndpointI
 	defer app.Close()
 	stopApp := context.AfterFunc(e.ctx, func() { _ = app.Close() })
 	defer stopApp()
-	ctx, cancel := context.WithTimeout(context.WithValue(e.ctx, sourceKey{}, srcOf(id)), e.dialTO)
+	of := context.WithValue(e.ctx, sourceKey{}, srcOf(id))
+	if c, ok := app.(stackTCP); ok {
+		of = context.WithValue(of, sentKey{}, c.sent)
+	}
+	if w, ok := e.dialer.(Waiter); ok && w.Wait(of, network, dstOf(id)) != nil {
+		e.cDialFail.Add(1)
+		return
+	}
+	ctx, cancel := context.WithTimeout(of, e.dialTO)
 	remote, err := e.dialer.DialContext(ctx, network, dstOf(id))
 	cancel()
 	if err != nil {

@@ -14,6 +14,8 @@ import (
 	"io"
 	"net"
 	"sync"
+
+	"github.com/AFK-in-RL/tsubasa/memory"
 )
 
 // Waiter is a source that can be waited for with nothing in hand.
@@ -37,15 +39,20 @@ func Wait(src any) bool {
 	return false
 }
 
-type (
-	room     [32 << 10]byte
-	datagram [1<<16 - 1]byte
-)
+type datagram [1<<16 - 1]byte
 
 var (
-	rooms     = sync.Pool{New: func() any { return new(room) }}
+	rooms     = sync.Pool{New: func() any { b := make([]byte, room()); return &b }}
 	datagrams = sync.Pool{New: func() any { return new(datagram) }}
 )
+
+// room is how much is carried at once, and as large is the skid buffer: while the one end takes no more it waits in hand.
+var room = sync.OnceValue(func() int {
+	if memory.Short() {
+		return 8 << 10
+	}
+	return 32 << 10
+})
 
 // Join carries both ways between two connections until neither has more to give, and closes
 // them. That one has ended is passed on as an end, and that it broke off as that, behind all
@@ -61,10 +68,10 @@ func never(error) bool { return false }
 func JoinUntil(a, b io.ReadWriteCloser, stands func(error) bool) bool {
 	var mu sync.Mutex
 	x, y := &side{c: a, mu: &mu, stands: stands}, &side{c: b, mu: &mu, stands: stands}
-	var ways sync.WaitGroup
-	ways.Go(func() { x.give(y) })
-	ways.Go(func() { y.give(x) })
-	ways.Wait()
+	other := make(chan struct{})
+	go func() { defer close(other); x.give(y) }()
+	y.give(x)
+	<-other
 	if x.stood || y.stood {
 		if !x.broke && !y.broke {
 			return true
@@ -130,8 +137,9 @@ func carry(dst io.Writer, src io.Reader, stands func(error) bool, lost func()) e
 		if drained {
 			Wait(src)
 		}
-		b := rooms.Get().(*room)
-		n, err := src.Read(b[:])
+		p := rooms.Get().(*[]byte)
+		b := *p
+		n, err := src.Read(b)
 		if n > 0 && dst != nil {
 			if m, werr := dst.Write(b[:n]); stands(werr) {
 				if back, ok := src.(interface{ Unread(p []byte) }); ok {
@@ -143,7 +151,7 @@ func carry(dst io.Writer, src io.Reader, stands func(error) bool, lost func()) e
 				lost()
 			}
 		}
-		rooms.Put(b)
+		rooms.Put(p)
 		if err != nil {
 			return err
 		}

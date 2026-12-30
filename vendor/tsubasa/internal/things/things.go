@@ -63,8 +63,9 @@ const (
 )
 
 // On is what takes in connections made to own, in the order of the ports: what listens on
-// every address or on that one, and not on the loopback alone.
-func (f *Finder) On(ctx context.Context, own netip.Addr) ([]Thing, error) {
+// every address or on that one, and not on the loopback alone. Of what may (nil: all) is not for,
+// nothing is said, and nothing asked.
+func (f *Finder) On(ctx context.Context, own netip.Addr, may func(port uint16) bool) ([]Thing, error) {
 	found, err := f.listening(own)
 	if err != nil {
 		return nil, err
@@ -74,6 +75,15 @@ func (f *Finder) On(ctx context.Context, own netip.Addr) ([]Thing, error) {
 	defer f.mu.Unlock()
 	was := f.known
 	f.known = map[listener]said{}
+	found = slices.DeleteFunc(found, func(l listener) bool {
+		if may == nil || may(l.at.Port()) {
+			return false
+		}
+		if s, ok := was[l]; ok {
+			f.known[l] = s // for the next, who may
+		}
+		return true
+	})
 	var asking sync.WaitGroup
 	told := make([]said, len(found))
 	for i, l := range found {

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/checksum"
 	"github.com/AFK-in-RL/tsubasa/internal/command"
 )
 
@@ -69,11 +70,6 @@ func openIptables(fam, cmd string, what []opening) (undo func()) {
 	rule := func(o opening) []string {
 		return append(append([]string{strings.ToUpper(o.hook)}, o.ipt...), "-j", "ACCEPT", "-m", "comment", "--comment", o.tag)
 	}
-	for _, o := range what {
-		if o.of(fam) {
-			_, _ = command.Run(cmd, append([]string{"-w", "-D"}, rule(o)...)...) // one left by a run that was killed
-		}
-	}
 	list, err := command.Run(cmd, "-w", "-S")
 	if err != nil {
 		return undo // a kernel without them
@@ -83,6 +79,10 @@ func openIptables(fam, cmd string, what []opening) (undo func()) {
 		r := rule(o)
 		c := f[" "+r[0]]
 		if c == nil || !o.of(fam) {
+			continue
+		}
+		if _, err := command.Run(cmd, append([]string{"-w", "-C"}, r...)...); err == nil { // it stays, with no moment without
+			rules = append(rules, r)
 			continue
 		}
 		ahead, shut := f.shut(c)
@@ -107,32 +107,15 @@ func openIptables(fam, cmd string, what []opening) (undo func()) {
 
 // openNft puts a rule into each other chain of nftables that refuses it, but for firewalld's.
 func openNft(what []opening) (undo func()) {
-	mark := func(o opening) string { return o.tag + ": " + o.nft }
-	// takeOut takes out the rules with our marks, and reads what is there without them.
-	takeOut := func() (list string, f firewall) {
-		for range 2 {
-			out, err := command.Run("nft", "-s", "-a", "list", "ruleset")
-			if err != nil {
-				return "", nil
-			}
-			list = string(out)
-			f = readNft(list)
-			ours := ""
-			for _, c := range f {
-				for _, r := range c.rules {
-					if slices.ContainsFunc(what, func(o opening) bool { return r.tag == mark(o) }) {
-						ours += fmt.Sprintf("delete rule %s %s handle %s\n", c.table, c.name, r.at)
-					}
-				}
-			}
-			if ours == "" {
-				break
-			}
-			_, _ = nftRules(ours)
+	mark := func(o opening) string { return o.tag + ": " + strings.ReplaceAll(o.nft, `"`, "") }
+	read := func() (list string, f firewall) {
+		out, err := command.Run("nft", "-s", "-a", "list", "ruleset")
+		if err != nil {
+			return "", nil
 		}
-		return list, f
+		return string(out), readNft(string(out))
 	}
-	list, f := takeOut() // what a run that was killed has left
+	list, f := read()
 	_, iptErr := exec.LookPath("iptables")
 	var opened bool
 	for _, c := range f {
@@ -148,7 +131,9 @@ func openNft(what []opening) (undo func()) {
 		var rules string
 		var refused []string
 		for _, o := range what {
-			if c.hook == o.hook && o.of(fam) && (o.port == "" || !speaksOf(ofTable(list, c.table), o.port)) {
+			if slices.ContainsFunc(c.rules, func(r fwRule) bool { return r.tag == mark(o) }) {
+				opened = true // it stays, with no moment without
+			} else if c.hook == o.hook && o.of(fam) && (o.port == "" || !speaksOf(ofTable(list, c.table), o.port)) {
 				rules += fmt.Sprintf("%s %s accept comment %q\n", at, o.nft, mark(o))
 				refused = append(refused, o.nft)
 			}
@@ -164,8 +149,20 @@ func openNft(what []opening) (undo func()) {
 		log.Printf("netcfg: chain %s of nft table %s refuses %s: rules of ours let that through (will revert on exit)", c.name, c.table, strings.Join(refused, ", "))
 	}
 	return func() {
-		if opened {
-			takeOut()
+		if !opened {
+			return
+		}
+		ours := ""
+		_, f := read()
+		for _, c := range f {
+			for _, r := range c.rules {
+				if slices.ContainsFunc(what, func(o opening) bool { return r.tag == mark(o) }) {
+					ours += fmt.Sprintf("delete rule %s %s handle %s\n", c.table, c.name, r.at)
+				}
+			}
+		}
+		if ours != "" {
+			_, _ = nftRules(ours)
 		}
 	}
 }
@@ -297,27 +294,15 @@ func probe(from netip.Addr, port uint16) []byte {
 	binary.BigEndian.PutUint16(udp, 40000+port)
 	binary.BigEndian.PutUint16(udp[2:], port)
 	binary.BigEndian.PutUint16(udp[4:], 8)
-	sum := func(b ...[]byte) uint16 {
-		n := uint32(0)
-		for _, b := range b {
-			for i := 0; i+1 < len(b); i += 2 {
-				n += uint32(b[i])<<8 | uint32(b[i+1])
-			}
-		}
-		for n > 0xffff {
-			n = n>>16 + n&0xffff
-		}
-		return ^uint16(n)
-	}
 	if from.Is6() {
 		to := netip.MustParseAddr("2001:500:2::c").As16()
 		src := from.As16()
-		binary.BigEndian.PutUint16(udp[6:], sum(src[:], to[:], []byte{0, 8, 0, 17}, udp))
+		binary.BigEndian.PutUint16(udp[6:], checksum.Of(17+8, src[:], to[:], udp))
 		return append(append(append([]byte{0x60, 0, 0, 0, 0, 8, 17, 2}, src[:]...), to[:]...), udp...)
 	}
 	to := netip.MustParseAddr("192.33.4.12").As4()
 	src := from.As4()
 	ip := append(append([]byte{0x45, 0, 0, 28, 0, 0, 0, 0, 2, 17, 0, 0}, src[:]...), to[:]...)
-	binary.BigEndian.PutUint16(ip[10:], sum(ip))
+	checksum.Header(ip)
 	return append(ip, udp...)
 }

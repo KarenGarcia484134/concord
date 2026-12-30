@@ -29,7 +29,7 @@ func SetupTun(name, addr string, mtu int) error {
 	if err := validateInterfaceName(name); err != nil {
 		return err
 	}
-	if err := validateMTU(mtu); err != nil {
+	if err := ValidateMTU(mtu); err != nil {
 		return err
 	}
 	addr, v6, err := tunAddrs4(addr)
@@ -62,7 +62,7 @@ func SetupTun(name, addr string, mtu int) error {
 //     that anchor, which is emptied on exit;
 //   - pf in use without it: it fails, saying what to add, rather than touch
 //     the host's rules.
-func SetupGateway(tunSubnet string, _ TunDevice) (func(), error) {
+func SetupGateway(tunSubnet string, _ TunDevice, _ []uint16) (func(), error) {
 	v4, v6, err := splitCIDRs(strings.Split(tunSubnet, ","))
 	if err != nil {
 		return nil, err

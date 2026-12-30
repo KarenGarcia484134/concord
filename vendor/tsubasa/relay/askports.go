@@ -30,7 +30,7 @@ import (
 // case in a hundred; of the best of four 78 and 147, and of eight 69 and 94.
 //
 // To one address it is the same handshake from each port, and of its pieces (crypto,
-// pieces.go) each has as many as the server needs, others than the rest: the server makes one
+// pieces.go) each has as many as the server needs or more, others than the rest: the server makes one
 // session of it, and answers at each port that it comes from. One that does not know of
 // pieces answers the first alone. To another address it is another, for the server sees
 // another client there; the session that nobody comes to ends by itself.
@@ -49,6 +49,16 @@ const (
 type outlet interface {
 	ask(*crypto.Initiator) error
 	more(*crypto.Initiator) error // of one that is answered in part
+}
+
+// perPort is how many beats of a handshake go from the ith of several ports: as many as the server needs, and of
+// thirds, of which there are fewer to lose, one more or two.
+func perPort(init *crypto.Initiator, i int) int {
+	n := init.Pieces()
+	if init.Thirds() {
+		n += 2 - i%2
+	}
+	return n
 }
 
 // say sends n more datagrams of a handshake.
@@ -73,13 +83,16 @@ type oneWire struct{ wireConn }
 
 func (w oneWire) ask(init *crypto.Initiator) error {
 	n := init.Pieces()
-	if n > 1 {
+	switch {
+	case init.Thirds():
+		n = 3*n + mrand.IntN(3)
+	case n > 1:
 		n = 2*n + mrand.IntN(5)
 	}
 	return say(w, init, n)
 }
 
-func (w oneWire) more(init *crypto.Initiator) error { return say(w, init, init.Pieces()) }
+func (w oneWire) more(init *crypto.Initiator) error { return say(w, init, perPort(init, 0)) }
 
 // several is the flows that a handshake goes out on, as one wire.
 type several struct {
@@ -162,14 +175,14 @@ func (h *oneHost) best() []int {
 }
 
 func (h *oneHost) ask(init *crypto.Initiator) error {
-	for _, i := range h.flows {
+	for k, i := range h.flows {
 		if h.of.said {
 			time.Sleep(mrand.N(askGap))
 		}
 		if h.of.said = true; len(h.of.heard) > 0 {
 			break
 		}
-		if err := say(h.of.on[i], init, init.Pieces()); err != nil {
+		if err := say(h.of.on[i], init, perPort(init, k)); err != nil {
 			h.of.err = err
 			_ = h.of.on[i].SetReadDeadline(time.Unix(1, 0)) // it is of no use: its listener says so
 		}
@@ -178,7 +191,7 @@ func (h *oneHost) ask(init *crypto.Initiator) error {
 }
 
 func (h *oneHost) more(init *crypto.Initiator) error {
-	return say(h.of.on[h.best()[0]], init, init.Pieces())
+	return say(h.of.on[h.best()[0]], init, perPort(init, 0))
 }
 
 func (f *several) Read(b []byte) (int, error) {

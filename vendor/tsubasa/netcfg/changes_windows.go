@@ -14,8 +14,16 @@ import (
 // with each. The callback is one for all: the runtime never frees any.
 var hearing sync.Map // uintptr -> *func()
 
+// callback is windows.NewCallback, and has a thread wait in the system for good. Without one, on one processor, the runtime
+// (Go 1.27) takes two calls that the system makes at once for a deadlock, and ends the program: what the first of them ran by
+// is not free as soon as it has returned, and of the threads none is counted as running.
+func callback(f any) uintptr {
+	go windows.WaitForSingleObject(windows.CurrentProcess(), windows.INFINITE)
+	return windows.NewCallback(f)
+}
+
 var onChange = sync.OnceValue(func() uintptr {
-	return windows.NewCallback(func(who, row, kind uintptr) uintptr {
+	return callback(func(who, row, kind uintptr) uintptr {
 		if f, ok := hearing.Load(who); ok {
 			(*f.(*func()))()
 		}

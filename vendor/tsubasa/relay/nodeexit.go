@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/crypto"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/mesh"
@@ -99,11 +100,14 @@ func (x *Mesh) with(id mesh.ID, psk []byte, cfg Config) Config {
 	return cfg.ofNode()
 }
 
-// sessionConfig is what of this node's own settings a session it makes is made with.
-func (x *Mesh) sessionConfig() Config {
-	return Config{Win: x.cfg.Win, MaxWire: x.cfg.MaxWire, Policy: x.cfg.Policy, Measure: true, FEC: x.cfg.FEC, Paths: x.cfg.Paths,
-		Reorder: x.cfg.Reorder, ReorderHold: x.cfg.ReorderHold, ReorderDepth: x.cfg.ReorderDepth, Control: x.cfg.Control, Logger: x.cfg.Logger, Transport: x.cfg.Transport}
+// GoBy has the sessions that this node makes from now on be made with cfg's settings.
+func (x *Mesh) GoBy(cfg Config) {
+	x.speaks.Store(&Config{Win: cfg.Win, MaxWire: cfg.MaxWire, Policy: cfg.Policy, Measure: true, FEC: cfg.FEC, Paths: cfg.Paths,
+		Reorder: cfg.Reorder, ReorderHold: cfg.ReorderHold, ReorderDepth: cfg.ReorderDepth, Control: cfg.Control, Logger: cfg.Logger, Transport: cfg.Transport})
 }
+
+// sessionConfig is what of this node's own settings a session it makes is made with.
+func (x *Mesh) sessionConfig() Config { return *x.speaks.Load() }
 
 // Start waits for the session, and has the packets go until ctx ends.
 func (e *NodeExit) Start(ctx context.Context) error {
@@ -283,6 +287,16 @@ func (e *NodeExit) OpenUDP(addr string) (DatagramFlow, error) {
 		return nil, err
 	}
 	return &datagrams{s: s}, nil
+}
+
+// NamesAvailable and OpenNamed are as a Client's.
+func (e *NodeExit) NamesAvailable() bool {
+	l, _, _, _ := e.session()
+	return l != nil && l.Has(crypto.CapNamed)
+}
+
+func (e *NodeExit) OpenNamed(resolver netip.AddrPort, addr string) (net.Conn, error) {
+	return e.OpenStream(namedPrefix + resolver.String() + "/" + addr)
 }
 
 func (e *NodeExit) StreamsAvailable() bool   { return true }

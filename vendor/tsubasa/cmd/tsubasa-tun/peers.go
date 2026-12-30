@@ -30,9 +30,14 @@ import (
 //	password = "a third"
 //	ips = "none"
 //
+//	[dave]
+//	password = "a fourth"
+//	to = "rome"
+//
 // An address without a prefix length is that one address. "none" says, as it
 // has to be said, that the client has no inner address: it is served streams
-// alone (-streams), and its inner packets are refused.
+// alone (-streams), and its inner packets are refused. "to" is another machine of
+// the server's network (-mesh): the client is that one's, and goes on there.
 func loadPeers(path string) ([]relay.Peer, error) {
 	d, err := conf.ParseFile(path)
 	if err != nil {
@@ -128,8 +133,8 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 		if !ok {
 			return nil, fmt.Errorf("peers: %q is outside any [client] section", key)
 		}
-		if field != "password" && field != "ips" && field != "refuse" {
-			return nil, fmt.Errorf("peers: [%s] has an unknown key %q (want password, ips, refuse)", name, field)
+		if field != "password" && field != "ips" && field != "refuse" && field != "to" {
+			return nil, fmt.Errorf("peers: [%s] has an unknown key %q (want password, ips, refuse, to)", name, field)
 		}
 		if !seen[name] {
 			seen[name] = true
@@ -145,8 +150,15 @@ func peersFromDoc(d *conf.Doc, derive func(string) []byte) ([]relay.Peer, error)
 		if pw == "" {
 			return nil, fmt.Errorf("peers: [%s] has no password", name)
 		}
-		p := relay.Peer{Name: name, PSK: derive(pw), Refuse: strings.TrimSpace(d.Str(name+".refuse", ""))}
+		p := relay.Peer{Name: name, PSK: derive(pw), Refuse: strings.TrimSpace(d.Str(name+".refuse", "")), To: strings.TrimSpace(d.Str(name+".to", ""))}
 		ips := d.Strs(name + ".ips")
+		if p.To != "" {
+			if len(ips) > 0 {
+				return nil, fmt.Errorf("peers: [%s] goes on to %s, where its addresses are said: it has no ips here", name, p.To)
+			}
+			peers = append(peers, p)
+			continue
+		}
 		if len(ips) == 1 && strings.TrimSpace(ips[0]) == "none" {
 			p.StreamsOnly = true
 			peers = append(peers, p)

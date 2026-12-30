@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/AFK-in-RL/tsubasa/crypto"
 )
 
 // A server that listens on one port is gone for a client whose way to that port is closed. Where
@@ -21,6 +23,9 @@ import (
 // has the one port open. A client that is told of ports which are not let in tries them in vain,
 // and all of them in turn once its server has gone. So a session is told of one, until a client's
 // flow has come by such a port, and then of the others.
+//
+// They are drawn from some of its host's that no client goes out by (SparePorts): what is sent to
+// one that a client has gone out by is that client's.
 type freePorts struct {
 	came func(from netip.AddrPort) bool // Config.FreePorts
 	draw func() uint16                  // one of them, 0 for none found (tests: another's)
@@ -32,14 +37,44 @@ const (
 	// Clear of where systems take the ports of their own flows from.
 	freeFirst, freeLast = 10000, 32767
 	freeTold            = 7 // how many a session is told of
+	freeSpare           = 64
 )
+
+// SparePorts draws the free ports for a run of a server (Config.Spare).
+func SparePorts() (ports []uint16) {
+	for range freeSpare {
+		if p := vacantPort(); p != 0 && !slices.Contains(ports, p) {
+			ports = append(ports, p)
+		}
+	}
+	return ports
+}
+
+// oneOf is one of ports that no program has just now, or of all where there are none.
+func oneOf(ports []uint16) uint16 {
+	if len(ports) == 0 {
+		return vacantPort()
+	}
+	for range 20 {
+		if p := ports[rand.IntN(len(ports))]; vacant(int(p)) {
+			return p
+		}
+	}
+	return 0
+}
+
+func vacant(port int) bool {
+	c, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+	if err == nil {
+		_ = c.Close()
+	}
+	return err == nil
+}
 
 // vacantPort is a port that no program has just now.
 func vacantPort() uint16 {
 	for range 20 {
-		p := freeFirst + rand.IntN(freeLast-freeFirst+1)
-		if c, err := net.ListenUDP("udp", &net.UDPAddr{Port: p}); err == nil {
-			_ = c.Close()
+		if p := freeFirst + rand.IntN(freeLast-freeFirst+1); vacant(p) {
 			return uint16(p)
 		}
 	}
@@ -57,21 +92,31 @@ func (s *Server) ports(ss *serverSession) []uint16 {
 			own = []uint16{uint16(la.Port)}
 		}
 	}
-	if s.free == nil || ss.as == looking { // a browser goes to one port of a site's
-		return own
-	}
-	n := 1
-	if s.free.open.Load() {
-		n = freeTold
+	looks := ss.as == looking
+	if s.free == nil || looks && !ss.link.PeerAnnounced(crypto.CapElsewhere) || !looks && len(s.fakes) > 0 {
+		return own // a flow under TCP headers goes to the port that a client's others go to
 	}
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	for range n - len(ss.free) {
-		if p := s.free.draw(); p != 0 && !slices.Contains(ss.free, p) {
-			ss.free = append(ss.free, p)
-		}
+	ss.free = s.free.more(ss.free)
+	if looks { // a browser goes to one port of a site's: the others are for when that is cut off
+		own = append(slices.Clone(own), 0)
 	}
 	return append(slices.Clone(own), ss.free...)
+}
+
+// more is ports with others to them, as many as a session is told of.
+func (f *freePorts) more(ports []uint16) []uint16 {
+	n := 1
+	if f.open.Load() {
+		n = freeTold
+	}
+	for range n - len(ports) {
+		if p := f.draw(); p != 0 && !slices.Contains(ports, p) {
+			ports = append(ports, p)
+		}
+	}
+	return ports
 }
 
 // flowBegins looks where a flow that a client has begun came to, until one has come by a free

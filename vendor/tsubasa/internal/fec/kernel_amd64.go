@@ -69,6 +69,18 @@ func sum2AVX2(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][
 func sum4AVX2(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
 
 //go:noescape
+func sum2SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
+
+//go:noescape
+func sum4SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
+
+//go:noescape
+func sum2GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
+
+//go:noescape
+func sum4GFNI128(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256]uint64)
+
+//go:noescape
 func coeffs512(dst *byte, n int, x uint64)
 
 //go:noescape
@@ -103,7 +115,7 @@ var affine = func() *[256]uint64 {
 // whole runs of 64 bytes, each times its coefficient in the destination's
 // row: laid out where l is 0, else those of length l where they are (sumBy).
 func sumRuns(dsts, srcs, coeffs [][]byte, l int) {
-	if best.block == 32 {
+	if best.block != 1 {
 		sumRuns256(dsts, srcs, coeffs, l)
 		return
 	}
@@ -133,14 +145,14 @@ type sumRoom struct {
 	coef []byte
 }
 
-// sumAhead is how many sources on the 256-bit kernels fetch: so many more addresses follow
-// the last one's.
+// sumAhead is how many sources ahead the 256-bit and 128-bit kernels fetch: so
+// many more addresses follow the last one's.
 const sumAhead = 8
 
 var sumPool = sync.Pool{New: func() any { return new(sumRoom) }}
 
-// sumRuns256 is sumRuns in 256-bit registers, without masks: where l is not 0
-// the first two bytes of every symbol are the same length, one product for
+// sumRuns256 is sumRuns in 256-bit or 128-bit registers, without masks: where l is
+// not 0 the first two bytes of every symbol are the same length, one product for
 // all of them, and what follows is added from the sources as they are.
 func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
 	n, at := len(dsts[0]), 0
@@ -153,7 +165,7 @@ func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
 			d[1] ^= gfMul[c][byte(l)]
 		}
 	}
-	if len(dsts) == 1 || len(srcs) < 3 || n < 32 { // reading each once for all of them saves nothing
+	if len(dsts) == 1 || len(srcs) < 3 || n < best.block { // reading each once for all of them saves nothing
 		for j, d := range dsts {
 			c := byte(0)
 			for i, s := range srcs {
@@ -190,15 +202,31 @@ func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
 			src = append(src, src[0])
 		}
 		s, c := unsafe.SliceData(src), unsafe.SliceData(coef)
-		switch gfni, four := best.name == "gfni", len(dsts) == 4; {
-		case gfni && four:
-			sum4GFNI(&to, n, s, k, c, affine)
-		case gfni:
-			sum2GFNI(&to, n, s, k, c, affine)
-		case four:
-			sum4AVX2(&to, n, s, k, c, nibbles)
-		default:
-			sum2AVX2(&to, n, s, k, c, nibbles)
+		switch four := len(dsts) == 4; best.name {
+		case "gfni":
+			if four {
+				sum4GFNI(&to, n, s, k, c, affine)
+			} else {
+				sum2GFNI(&to, n, s, k, c, affine)
+			}
+		case "avx2":
+			if four {
+				sum4AVX2(&to, n, s, k, c, nibbles)
+			} else {
+				sum2AVX2(&to, n, s, k, c, nibbles)
+			}
+		case "gfni128":
+			if four {
+				sum4GFNI128(&to, n, s, k, c, affine)
+			} else {
+				sum2GFNI128(&to, n, s, k, c, affine)
+			}
+		case "ssse3":
+			if four {
+				sum4SSSE3(&to, n, s, k, c, nibbles)
+			} else {
+				sum2SSSE3(&to, n, s, k, c, nibbles)
+			}
 		}
 	}
 	clear(src)
@@ -221,6 +249,10 @@ var kernels = func() []kernel {
 	// 512-bit instructions as light as these, as the first AVX-512
 	// processors did -- which have no GFNI, and use the avx2 kernel.
 	wide := cpu.X86.HasAVX512F && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512DQ && cpu.X86.HasAVX512GFNI && cpu.X86.HasBMI2
+	many := 0
+	if cpu.X86.HasBMI2 { // which every processor with AVX2 has, though not every virtual one
+		many = 16
+	}
 	ks := []kernel{
 		{name: "gfni512", block: 1, usable: wide, why: "no GFNI with AVX-512",
 			mulAdd: func(dst, src []byte, c byte) {
@@ -229,7 +261,7 @@ var kernels = func() []kernel {
 			mul: func(dst, src []byte, c byte) {
 				mulGFNI512(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
-			group: 4, lone: true, coeffs: true},
+			group: 4, one: true, lone: true, coeffs: true},
 		{name: "gfni", block: 32, tail: true, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
@@ -245,6 +277,14 @@ var kernels = func() []kernel {
 			mul: func(dst, src []byte, c byte) {
 				mulAVX2(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
+			group: 4, many: many},
+		{name: "gfni128", block: 16, tail: true, usable: cpu.X86.HasSSSE3 && gfni, why: "no GFNI",
+			mulAdd: func(dst, src []byte, c byte) {
+				mulAddSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+			},
+			mul: func(dst, src []byte, c byte) {
+				mulSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+			},
 			group: 4},
 		{name: "ssse3", block: 16, tail: true, usable: cpu.X86.HasSSSE3, why: "no SSSE3",
 			mulAdd: func(dst, src []byte, c byte) {
@@ -252,7 +292,8 @@ var kernels = func() []kernel {
 			},
 			mul: func(dst, src []byte, c byte) {
 				mulSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
-			}},
+			},
+			group: 4},
 	}
 	return ks
 }()

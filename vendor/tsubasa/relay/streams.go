@@ -23,7 +23,6 @@ import (
 	"net"
 	"net/netip"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -32,7 +31,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/ferry"
 	"github.com/AFK-in-RL/tsubasa/internal/due"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
-	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 
@@ -46,6 +44,7 @@ const (
 
 	resetDialFailed byte = 1
 	resetNotGiven   byte = 5 // it is for something its opener may not have (asked.go)
+	resetNoAddress  byte = 6 // it was opened by a name, which has none (byname.go)
 )
 
 // streamsWait is how long the stream connection of a client is kept, at either end, with nothing
@@ -84,7 +83,7 @@ type serverStreams struct {
 	conn *rstream.Conn
 	cur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on; nil: it is one that goes on (hold.go), and the client is not back
 	path streamPaths
-	key  *serverKey
+	key   *serverKey
 	from  netip.Addr   // where the client was when it opened the connection
 	told  atomic.Int32 // the width what it was told of the path was found at, until it has gone by it; -1: told nothing
 	udpEx bool
@@ -103,7 +102,7 @@ type serverStreams struct {
 // onStream hands a stream packet to its client's stream connection, starting
 // one for a token not seen before.
 func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event) {
-	if !s.cfg.Streams {
+	if !s.cfg.Streams || ss.key.to != "" {
 		if up, ok := ss.upstream().(bareUpstream); ok {
 			up.bareUp(ev.Token, ev.Data) // not a stream of this server's: payload it carries, sent bare
 		}
@@ -243,7 +242,7 @@ func (c Config) datagramOf(l *link.Link, token uint32, stream uint64, p []byte) 
 		return nil, true
 	}
 	wires, err := l.Encode(datagramPacket(token, stream, p))
-	return wires, err == nil
+	return wires, err != link.ErrNotReady // for whatever else it may be, the next one may go
 }
 
 func (s *Server) sendDatagrams(ss *serverSession, token uint32, stream uint64, ps [][]byte) bool {
@@ -272,7 +271,7 @@ func (c *Client) sendDatagrams(cs *clientStreams, stream uint64, ps [][]byte) bo
 		return false
 	}
 	for _, p := range ps {
-		wires, ok := c.cfg.datagramOf(l, cs.token, stream, p)
+		wires, ok := c.cfg().datagramOf(l, cs.token, stream, p)
 		if !ok {
 			return false
 		}
@@ -304,7 +303,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		if s.streamConns == nil {
 			s.streamConns = make(map[streamKey]*serverStreams)
 		}
-		st = &serverStreams{batch: newBatchWriter(s.conn), key: ss.key, from: addr, udpEx: supportsUDPEx(ss.link)}
+		st = &serverStreams{batch: newBatchWriter(s.conn, s.joins), key: ss.key, from: addr, udpEx: supportsUDPEx(ss.link)}
 		st.told.Store(int32(level))
 		st.goesOn(ss)
 		cfg := s.streamConfig(st, token)
@@ -378,7 +377,7 @@ func (s *Server) streamConfig(st *serverStreams, token uint32) rstream.Config {
 		TailRepair:   !s.cfg.NoTailRepair,
 		StreamWindow: s.cfg.StreamWindow,
 		ConnWindow:   s.cfg.ConnWindow,
-		SendBuffer:   s.cfg.StreamSendBuffer,
+		Room:         s.cfg.StreamRoom,
 		Logf:         s.cfg.logf,
 	}
 	if st.batch != nil {
@@ -438,16 +437,9 @@ func (s *Server) sendStream(st *serverStreams, path uint8, token uint32, p []byt
 		_, err = bw.writeBareToUDP(w, peer) // the wire is a chain's: its hops repair no stream packet
 		return err
 	}
-	_, err = s.put(ss, w, peer)
+	_, err = s.putAs(ss, w, peer, false)
 	return err
 }
-
-// batchRoom is where a batch's datagrams are built, each in its place from
-// the first byte on the wire to the last: sent, it is another batch's.
-var batchRoom = sync.Pool{New: func() any { return new([64][2048]byte) }}
-
-// wrapRoom is the most that any shaper puts ahead of a packet.
-const wrapRoom = obfs.Overhead
 
 // sendStreamBatch seals stream packets and sends them in one system call.
 func (s *Server) sendStreamBatch(st *serverStreams, path uint8, token uint32, pkts [][]byte, filler []bool) error {
@@ -457,35 +449,30 @@ func (s *Server) sendStreamBatch(st *serverStreams, path uint8, token uint32, pk
 	}
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
+	b := sealingFor(len(pkts))
+	defer b.done()
+	ws, firstErr := b.seal(ss.link, path, token, pkts, filler)
+	if s.toOutsider(ss, ws, peer) {
+		return firstErr
+	}
+	ask := s.joins.try(ss.link, ws, s.cfg.logf)
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
-	room := batchRoom.Get().(*[64][2048]byte)
-	defer batchRoom.Put(room)
-	var firstErr error
-	now := time.Now()
-	for i, p := range pkts {
-		var b []byte
-		if i < len(room) {
-			b = room[i][:wrapRoom]
-		} else {
-			b = make([]byte, wrapRoom)
-		}
-		w, err := ss.link.AppendStream(b, path, token, p, filler[i], now)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
+	for _, w := range ws {
 		to := ss.leaving(w[wrapRoom:], peer)
 		if _, ok := wayOf(to); ok {
-			_, _ = s.put(ss, w[wrapRoom:], to)
+			_, _ = s.putAs(ss, w[wrapRoom:], to, false)
 			continue
 		}
 		w = ss.shaper(s.underTCP(to)).WrapIn(w, wrapRoom)
 		st.wires, st.addrs = append(st.wires, w), append(st.addrs, to)
 	}
-	if err := st.batch.write(st.wires, st.addrs, ss.link.PeerAnnounced(crypto.Cap312)); err != nil {
+	err := st.batch.write(st.wires, st.addrs, ss.link.PeerAnnounced(crypto.Cap312))
+	s.joins.done()
+	if err != nil {
 		return err
+	}
+	if ask != nil {
+		_, _ = s.writeTo(ss, ask, peer)
 	}
 	if err := st.batch.takeRefusal(); err != nil {
 		s.cfg.logf("UDP segmentation offload refused (%v): sending stream packets one message each", err)
@@ -533,35 +520,39 @@ func (s *Server) acceptStreams(ctx context.Context, k streamKey, st *serverStrea
 
 func (s *Server) serveStream(ctx context.Context, str *rstream.Stream, user string) {
 	ctx = context.WithValue(ctx, userOf{}, user)
-	out := func(network string) func(context.Context, string) (net.Conn, error) {
+	out := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dial := s.udpDial; dial != nil && network == "udp" {
+			return dial(ctx, addr)
+		}
+		if dial := s.streamDial; dial != nil && network == "tcp" {
+			return dial(ctx, addr)
+		}
 		if x := s.cfg.Mesh; x != nil {
-			if w := x.clients.Load(); w != nil {
-				return func(ctx context.Context, addr string) (net.Conn, error) { return w.dial(ctx, network, addr) }
+			if w := x.clients.Load(); w != nil && forInternet(addr) {
+				return w.dial(ctx, network, addr)
 			}
 		}
-		return s.dialTarget(network)
+		return s.dialTarget(network)(ctx, addr)
 	}
-	if target, ok := strings.CutPrefix(str.Addr(), udpPrefix); ok {
-		dial := s.udpDial
-		if dial == nil {
-			dial = out("udp")
-		}
+	target := str.Addr()
+	if to, ok := strings.CutPrefix(target, udpPrefix); ok {
+		dial := func(ctx context.Context) (net.Conn, error) { return out(ctx, "udp", to) }
 		// Concord: a negotiated wildcard flow retains one socket across destinations.
-		if target == "*" {
+		if to == "*" {
 			if !str.UDPEx() || s.cfg.Mesh != nil && s.cfg.Mesh.clients.Load() != nil {
 				str.Reset(resetDialFailed)
 				return
 			}
-			dial = s.openFullCone
+			dial = func(ctx context.Context) (net.Conn, error) { return s.openFullCone(ctx, to) }
 		}
-		s.serveDatagrams(ctx, wholeDatagrams{str}, target, user, func(ctx context.Context) (net.Conn, error) { return dial(ctx, target) })
+		s.serveDatagrams(ctx, wholeDatagrams{str}, to, user, dial)
 		return
 	}
-	dial := s.streamDial
-	if dial == nil {
-		dial = out("tcp")
+	dial := func(ctx context.Context) (net.Conn, error) { return out(ctx, "tcp", target) }
+	if what, ok := strings.CutPrefix(target, namedPrefix); ok {
+		dial = func(ctx context.Context) (net.Conn, error) { return dialNamed(ctx, out, what) }
 	}
-	s.serveTCP(ctx, str, user, func(ctx context.Context) (net.Conn, error) { return dial(ctx, str.Addr()) })
+	s.serveTCP(ctx, str, user, dial)
 }
 
 // serveTCP joins a stream to the connection it was opened for, which dial makes.
@@ -570,8 +561,12 @@ func (s *Server) serveTCP(ctx context.Context, str *rstream.Stream, user string,
 		return
 	}
 	defer s.joined.Done()
-	if conn, ok := s.dialled(ctx, str.Addr(), str.Reset, dial); ok {
-		s.splice(s.openFlow(&flow{user: user, kind: "tcp", to: str.Addr(), str: str, conn: conn}))
+	target := str.Addr()
+	if what, ok := strings.CutPrefix(target, namedPrefix); ok {
+		_, target, _ = strings.Cut(what, "/")
+	}
+	if conn, ok := s.dialled(ctx, target, str.Reset, dial); ok {
+		s.splice(s.openFlow(&flow{user: user, kind: "tcp", to: target, str: str, conn: conn}))
 	}
 }
 
@@ -590,11 +585,14 @@ func (s *Server) dialled(ctx context.Context, target string, reset func(byte), d
 	if n, due := s.streamFails.count(time.Now()); due {
 		s.cfg.logf("%d stream connection(s) failed, the latest to %q: %v", n, target, err)
 	}
-	code := resetDialFailed
-	if errors.Is(err, errNotGiven) {
-		code = resetNotGiven
+	switch {
+	case errors.Is(err, errNotGiven):
+		reset(resetNotGiven)
+	case errors.Is(err, errNoAddress):
+		reset(resetNoAddress)
+	default:
+		reset(resetDialFailed)
 	}
-	reset(code)
 	return nil, false
 }
 
@@ -729,19 +727,21 @@ func (s *Server) ferries(str someDatagrams, f *flow) {
 
 // dialTarget connects where a stream asks to go, resolving names here at the
 // server. It will not connect to the server's own loopback, link-local or
-// unspecified addresses: a stream is someone else's request, and those are the
+// unspecified addresses, or to where a cloud tells the host what is for that alone
+// (hostsOwn): a stream is someone else's request, and those are the
 // server's private business. Nor, unless clients are to reach each other, to
 // an inner address a client holds.
 func (s *Server) dialTarget(network string) func(context.Context, string) (net.Conn, error) {
 	if dial := s.cfg.Dial; dial != nil {
 		return func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, network, addr) }
 	}
-	d := net.Dialer{Timeout: streamDialTimeout, Control: s.checkTarget}
+	d := net.Dialer{Timeout: streamDialTimeout, Control: s.refuseTarget}
 	return func(ctx context.Context, addr string) (net.Conn, error) { return d.DialContext(ctx, network, addr) }
 }
 
-func (s *Server) checkTarget(network, address string, conn syscall.RawConn) error {
-	if err := refuseLocalTarget(network, address, conn); err != nil {
+// refuseTarget is why dialTarget does not connect to address.
+func (s *Server) refuseTarget(network, address string, c syscall.RawConn) error {
+	if err := refuseLocalTarget(network, address, c); err != nil {
 		return err
 	}
 	if ap, err := netip.ParseAddrPort(address); err == nil && s.hub != nil && !s.cfg.ClientToClient && s.hub.holds(ap.Addr().Unmap()) {
@@ -756,7 +756,7 @@ func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
 		return err
 	}
 	a := ap.Addr().Unmap()
-	if a.IsLoopback() || a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsMulticast() {
+	if a.IsLoopback() || a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsMulticast() || hostsOwn(a) {
 		return fmt.Errorf("refusing a stream to %v", a)
 	}
 	return nil
@@ -765,7 +765,7 @@ func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
 // splice joins a flow's stream to its connection until they are over, or the server stands
 // still.
 func (s *Server) splice(f *flow) {
-	if !ferry.JoinUntil(counted{f.str, f}, f.conn, stands) {
+	if !ferry.JoinUntil(counted{f.str, f, s}, f.conn, stands) {
 		s.closeFlow(f)
 	}
 }
@@ -797,7 +797,6 @@ type clientStreams struct {
 	server string
 	udpEx  bool
 	path   streamPaths
-	room   []byte // sendStream's
 }
 
 // streamPaths is the paths a stream connection's packets may go on, each with its
@@ -969,9 +968,14 @@ func (c *Client) streamConn() *clientStreams {
 		}
 	}
 	cs.conn = rstream.New(rstream.Config{
-		UDPEx:     cs.udpEx,
-		Client:    true,
-		Send:      func(path uint8, p []byte, filler bool) error { return c.sendStream(cs, path, p, filler) },
+		UDPEx:  cs.udpEx,
+		Client: true,
+		Send: func(path uint8, p []byte, filler bool) error {
+			return c.sendStreams(cs, path, [][]byte{p}, []bool{filler})
+		},
+		SendBatch: func(path uint8, pkts [][]byte, filler []bool) error {
+			return c.sendStreams(cs, path, pkts, filler)
+		},
 		Datagrams: func(stream uint64, ps [][]byte) bool { return c.sendDatagrams(cs, stream, ps) },
 		MaxPacket: func() int { return c.maxStreamPacket(cs) },
 		Owed: func() int {
@@ -997,13 +1001,13 @@ func (c *Client) streamConn() *clientStreams {
 		IdleTimeout:  streamsWait(c.currentLink()),
 		Keepalive:    c.streamBeat,
 		Heard:        c.heardAt,
-		TailRepair:   !c.cfg.NoTailRepair,
-		StreamWindow: c.cfg.StreamWindow,
-		ConnWindow:   c.cfg.ConnWindow,
-		SendBuffer:   c.cfg.StreamSendBuffer,
+		TailRepair:   !c.cfg().NoTailRepair,
+		StreamWindow: c.cfg().StreamWindow,
+		ConnWindow:   c.cfg().ConnWindow,
+		Room:         c.cfg().StreamRoom,
 		Learned:      c.learned[server],
 		Carried:      &c.onStreams,
-		Logf:         c.cfg.logf,
+		Logf:         c.cfg().logf,
 	})
 	cs.path.conn.Store(cs.conn)
 	c.streams = cs
@@ -1017,7 +1021,7 @@ func (c *Client) streamConn() *clientStreams {
 		}
 		c.learned = map[string]rstream.Learned{server: cs.conn.Learned()}
 	}()
-	traceStream(c.cfg.logf, "to the exit", cs.conn)
+	traceStream(c.cfg().logf, "to the exit", cs.conn)
 	return cs
 }
 
@@ -1042,8 +1046,8 @@ func (c *Client) maxStreamPacket(cs *clientStreams) int {
 	return n
 }
 
-func (c *Client) sendStream(cs *clientStreams, path uint8, p []byte, filler bool) error {
-	now := time.Now()
+// sendStreams sends stream packets on a path, in as few system calls as they go in.
+func (c *Client) sendStreams(cs *clientStreams, path uint8, pkts [][]byte, filler []bool) error {
 	c.lastTX.now()
 	c.mu.Lock()
 	l, tun := c.link, c.tun
@@ -1051,17 +1055,33 @@ func (c *Client) sendStream(cs *clientStreams, path uint8, p []byte, filler bool
 	if l == nil || supportsUDPEx(l) != cs.udpEx {
 		return ErrNoStreams
 	}
-	w, err := l.AppendStream(cs.room[:0], path, cs.token, p, filler, now)
-	if err != nil {
-		return err
+	b := sealingFor(len(pkts))
+	defer b.done()
+	ws, err := b.seal(l, path, cs.token, pkts, filler)
+	for _, p := range pkts {
+		c.up.Add(uint64(len(p)))
 	}
-	cs.room = w
-	c.up.Add(uint64(len(p)))
 	if bw, ok := tun.(bareWire); ok {
-		_, err = bw.writeBare(w) // the wire is a chain's: its hops repair no stream packet
+		for _, w := range ws {
+			_, e := bw.writeBare(w[wrapRoom:]) // the wire is a chain's: its hops repair no stream packet
+			err = cmp.Or(err, e)
+		}
 		return err
 	}
-	_, err = tun.Write(w)
+	return cmp.Or(err, c.sendRun(l, tun, ws))
+}
+
+// sendRun sends a burst that is sealed for l, of one path, each beat behind wrapRoom bytes, which are its to write over.
+func (c *Client) sendRun(l *link.Link, tun wireConn, ws [][]byte) error {
+	if len(ws) == 0 {
+		return nil
+	}
+	ask := c.joins.try(l, ws, c.cfg().logf)
+	err := writeRun(tun, ws)
+	c.joins.done()
+	if ask != nil {
+		_, _ = tun.Write(ask)
+	}
 	return err
 }
 

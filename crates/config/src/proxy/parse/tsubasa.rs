@@ -62,7 +62,6 @@ fn validate(o: &TsubasaOpts) -> R<()> {
         "udp" => match o.look.as_str() {
             "" => "",
             "quic" if o.obfs => "'look': cannot be combined with 'obfs'",
-            "quic" if o.sni.is_empty() => "'look': requires 'sni'",
             "quic" => "",
             _ => "'look': expected quic or an empty value",
         },
@@ -153,9 +152,19 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used, reason = "test fixture objects")]
+    fn accepts_quic_look_without_sni() {
+        let node = json!({"type": "tsubasa", "name": "test", "server": "example.com", "port": 443, "password": "test", "look": "quic"});
+        let node = node.as_object().unwrap();
+        assert!(matches!(
+            parse_proxy(node, &Capabilities::full()),
+            Ok(ProxyParse::Ok(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test fixture objects")]
     fn rejects_invalid_tsubasa_options() {
         for extra in [
-            json!({"look": "quic"}),
             json!({"sni": "example.com", "look": "quic", "obfs": true}),
             json!({"transport": "invalid"}),
             json!({"look": "invalid"}),

@@ -5,6 +5,8 @@ package tun
 import (
 	"encoding/binary"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/checksum"
 )
 
 // Refuser6 answers the IPv6 packets an adapter hands over that are not
@@ -86,10 +88,7 @@ func Unreachable6(pkt []byte) []byte {
 	copy(out[hdr+icmpHdr:], quote)
 	// Checksum over the pseudo-header (addresses, upper-layer length, next header)
 	// and the message.
-	sum := sum16(out[8:40], 0)
-	sum += uint32(icmpHdr + len(quote))
-	sum += 58
-	putBE16(out[hdr+2:hdr+4], fold(sum16(out[hdr:], sum)))
+	putBE16(out[hdr+2:hdr+4], checksum.Of(58+uint32(icmpHdr+len(quote)), out[8:]))
 	return out
 }
 
@@ -156,32 +155,8 @@ func Reset6(pkt []byte) []byte {
 	t[12] = tcpHdr / 4 << 4
 	// Checksum over the pseudo-header (addresses, upper-layer length, next
 	// header) and the segment.
-	sum := sum16(out[8:40], 0) + tcpHdr + 6
-	putBE16(t[16:18], fold(sum16(t, sum)))
+	putBE16(t[16:18], checksum.Of(6+tcpHdr, out[8:]))
 	return out
-}
-
-// The Internet checksum (RFC 1071).
-
-// sum16 accumulates the 16-bit one's-complement sum of b into init.
-func sum16(b []byte, init uint32) uint32 {
-	s := init
-	i := 0
-	for ; i+1 < len(b); i += 2 {
-		s += uint32(b[i])<<8 | uint32(b[i+1])
-	}
-	if i < len(b) { // odd trailing byte, padded with a zero low byte
-		s += uint32(b[i]) << 8
-	}
-	return s
-}
-
-// fold reduces a 32-bit accumulator to the 16-bit one's-complement checksum.
-func fold(s uint32) uint16 {
-	for s>>16 != 0 {
-		s = (s & 0xffff) + (s >> 16)
-	}
-	return ^uint16(s)
 }
 
 func be16(b []byte) uint16 { return uint16(b[0])<<8 | uint16(b[1]) }

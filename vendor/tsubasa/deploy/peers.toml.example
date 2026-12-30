@@ -36,6 +36,14 @@ ips = ["10.9.0.3"]
 # password = "change-me-to-a-long-random-secret-4"
 # ips = "none"
 
+# A client of another machine of the network (-mesh), who comes to that by this
+# one. It has a password and addresses of its own there, and what it sends is
+# handed on as it came: nothing here can read it. The link is printed there, with
+# -link and the address of this server, and -via-password and this password:
+# [friend]
+# password = "change-me-to-a-long-random-secret-5"
+# to = "rome"
+
 # A client taken off the server, without forgetting it: its handshakes get no
 # answer, and the server's log says who tried and why it was refused. Deleting
 # the section instead leaves its attempts looking like any wrong password.

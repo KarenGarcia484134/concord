@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//go:build (!amd64 && !arm64) || purego
+//go:build (!amd64 && !arm64 && !((ppc64 || ppc64le) && vsx)) || purego
 
 package fec
 

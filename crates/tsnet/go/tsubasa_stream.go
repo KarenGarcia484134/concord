@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
 // Keep the FFI queue below the relay's own stream buffer while writes are in flight.
@@ -301,7 +302,12 @@ func ctb_udp_open(h C.int64_t, addr *C.char, length C.size_t, id C.int64_t, why 
 			p, err := flow.ReadDatagram()
 			return target, p, err
 		}
-		u.send = func(_ string, p []byte) error { return flow.SendDatagram(p) }
+		u.send = func(_ string, p []byte) error {
+			if len(p) > sizing.MaxUDPPayload {
+				return relay.ErrDatagramTooLarge
+			}
+			return flow.SendDatagram(p)
+		}
 		closeFlow = flow.Close
 	}
 	handle := ctbNext.Add(1)

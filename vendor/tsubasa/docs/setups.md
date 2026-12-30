@@ -9,16 +9,19 @@ last column is where the speed on a bad path comes from
 |---|---|---|---|
 | a computer's traffic through your server | **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** | `tsubasa-tun` with `-streams` | **streams** |
 | some of it by one server, some by another | yamabiko, with a lane for each | `tsubasa-tun` with `-streams` on each | **streams** |
-| the TV and the console at home as well | yamabiko on a Linux machine, with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
+| every device at home, the TV and the console too | yamabiko on the router ([OpenWrt](https://github.com/AFK-in-RL/yamabiko/blob/main/deploy/yamabiko-openwrt.md)), or on another Linux machine with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
 | all traffic of a server or a small box, nothing sorted | `tsubasa-tun -mode client` | `tsubasa-tun` | packets |
 | your own machines, each reaching the others | yamabiko with `[mesh]` | the same, or `tsubasa-tun` with `-mesh` | **streams** |
-| clients of one server reaching each other | yamabiko or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
+| somebody to come to your server by another of yours, which reads nothing | yamabiko, with `via=` in its link | `tsubasa-tun` with `-streams` and `-mesh`, on both | **streams** |
+| clients of one server reaching each other | yamabiko, with `let-in = true` to be reached, or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
 | one application's UDP: a WireGuard peer, a game | `tsubasa-client` | `tsubasa-server` | packets |
 
 - [Why yamabiko](#why-yamabiko)
 - [The server for it](#the-server-for-it)
 - [Hosts that are not an ordinary server](#hosts-that-are-not-an-ordinary-server)
 - [More than one way to the server](#more-than-one-way-to-the-server)
+- [Where each connection is cut after a few packets](#where-each-connection-is-cut-after-a-few-packets)
+- [By way of another server](#by-way-of-another-server)
 - [Machines that reach each other](#machines-that-reach-each-other)
 - [When it is slow](#when-it-is-slow)
 - [When it does not come up](#when-it-does-not-come-up)
@@ -106,6 +109,67 @@ server. Several processes to the same server measure nothing of each other.
 For several servers, put them all into one yamabiko: `nodes`, with a lane for
 whatever should go by a particular one.
 
+**A client with two lines of its own** goes out by the one that its default route names. A server
+that is to be reached by the other has a route there for its address, made before yamabiko starts:
+`ip route add 203.0.113.9 via 192.0.2.1 dev wan2`. yamabiko leaves it as it is, and one for a
+network in `route.direct` too. 313.33 takes them out; with that one a table of its own does it:
+`ip route add default via 192.0.2.1 dev wan2 table 100` and `ip rule add to 203.0.113.9 lookup 100`.
+
+## Where each connection is cut after a few packets
+
+Russia's firewall does that to connections to the addresses of many data centres abroad, and others may. The tunnel comes
+up, the first page begins, and then all stands still. yamabiko's log says `flows to ADDRESS are cut after 20 datagrams or so`,
+and from then on it goes by one connection after another. That is enough for messages and small pages
+([how](how-it-works.md#the-quic-look)). For more, in this order:
+
+1. **A name that gets through, at a port where it does.** Take `look = "quic"` (with fake-TCP `"tls"`), and give `look-name` a site that
+   you know to load at full speed there, or several with commas between them: `look-name = "a.example.org, b.example.org"`. Have
+   yamabiko go to the ports that browsers do: `server-ports = [443, 8443]`, or `&ports=443,8443` in the node's link. In one such
+   network, measured in December 2026, a name helped at those two UDP ports and at no other. yamabiko finds a name that
+   works, keeps to it, and uses both ports. Tell nobody which name: one that stands in public lists does not work for long. yamabiko's
+   log does not name those that you gave. The server's does (`the look's site`): take them out before you show it to anybody.
+
+   The server stays as it is. On Linux it answers at every UDP port that no program has, so these two need only be let in by the
+   provider's filter, where there is one. With `-firewall=false`, or on another system, it has to listen there: `-listen :443,8443`.
+2. **The other transport.** `transport = "faketcp-auto"`, and `-transport auto` at the server: a name that does nothing over UDP
+   may over TCP.
+3. **An address that is not cut.** A machine in another network that forwards a port to the server is enough (`also=` in the
+   node's link), or a second server, the two made one network ([below](#by-way-of-another-server)).
+
+At the server, `-look-site HOST:443` fixes the site that strangers find there. Without it the server carries them to the sites
+that your clients name, and connects to those itself. If it is to stay away from some network altogether, its firewall can see
+to that: `iptables -A OUTPUT -d 203.0.113.0/24 -j REJECT`.
+
+## By way of another server
+
+One server, `near`, has the good line to you, and another, `rome`, the line out that you want. Make the two one
+network ([below](#machines-that-reach-each-other)); what is left depends on who goes out there.
+
+- **You.** Bring your computer into the network as well, and take `near>rome.internal` for its exit, on
+  yamabiko's panel or in a rule. `near` reads nothing.
+- **All clients of `near`**, with nothing changed at their end: `-out rome` there. It opens their
+  connections, so it sees where they go.
+- **Somebody else, and `near` is to read nothing.** They have a password at each server. In
+  `near`'s `-peers` file it leads on, and in `rome`'s it has their addresses, as any client's:
+
+  ```
+  # at near
+  [friend]
+  password = "one long random secret"
+  to = "rome"
+
+  # at rome
+  [friend]
+  password = "another one"
+  ips = ["10.9.0.7"]
+  ```
+
+  The link for them is printed at `rome`: the command that it runs with, and `-link`, the address of
+  `near`, and `-via-password 'one long random secret'`. It goes into yamabiko as any link does.
+
+[How it works](how-it-works.md#a-network-of-ones-own-machines) has more of all three. A host that is to
+be a relay and nothing else, of nobody's network, runs `tsubasa-middle`.
+
 ## Machines that reach each other
 
 **A network of your own machines** has them reach each other wherever they are:
@@ -123,7 +187,9 @@ works](how-it-works.md#a-network-of-ones-own-machines) has the commands.
 addresses, when
 
 - the server runs with `-client-to-client`, and with `-multi` or `-peers`;
-- each has an inner address of its own (`tun-addr`, `-tun-addr`).
+- each has an inner address of its own (`tun-addr`, `-tun-addr`);
+- a yamabiko that is to be reached has `let-in = true`: left out, nothing that begins at
+  the server's side comes in to it, whoever sends it.
 
 One may come over IPv4 and another over IPv6: the inner addresses are the
 same either way, and the server needs both kinds of address.
@@ -214,3 +280,5 @@ With the line there and still slow:
 | `open TUN (needs root …)` | no root, or no `/dev/net/tun` |
 | `this host has no IPv4 default route` | the server runs, and sends nothing on by IPv4 |
 | `-client-to-client lets them through` | one client sent to another, and the server keeps them apart |
+| `nothing that begins there is let in` | another client of the server, or its owner, began a connection to this computer: `let-in = true` in yamabiko's config has it come in |
+| `this is not to be had at an address and port` | a program asks yamabiko or `tsubasa-tun` by `127.0.0.1:PORT` for what only its socket file gives: `curl --unix-socket yamabiko.sock http://localhost/...`, and the file that `-control unix:PATH` names for a server |

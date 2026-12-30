@@ -14,8 +14,7 @@ import (
 func parsePacket(p []byte) (uint64, uint64, []frame, error) { return parsePacketInto(p, nil) }
 
 // A packet's frames go in the room its reader gives them, as many as fit, and
-// those past it where append puts them: the same frames either way. (By
-// PatchouliTC, pull request 22.)
+// those past it where append puts them: the same frames either way.
 func TestFramesGoInTheRoomGiven(t *testing.T) {
 	var room [inlineFrames]frame
 	for _, empty := range [][]byte{{0, 0}, {1, 0}} {
@@ -77,8 +76,8 @@ func TestPacketRoundTrip(t *testing.T) {
 		stripes: []heldStripe{{first: 936, packets: 60, repairs: 3}, {first: 1000, whole: true}, {first: 1064, repairs: 1}}}
 	p := reportPart(nil, appendTally(nil, told))
 	own := len(p)
-	p = binary.AppendUvarint(p, 77)
-	p = binary.AppendUvarint(p, 12) // the watermark: packet 65
+	p = binary.AppendUvarint(p, 1077)
+	p = binary.AppendUvarint(p, 12) // the watermark: packet 1065
 	p = appendOpen(p, 3, "example.com:443")
 	p = appendStream(p, 3, 0, []byte("GET / HTTP/1.1"), false)
 	p = appendStream(p, 5, 1<<40, nil, true)
@@ -88,7 +87,7 @@ func TestPacketRoundTrip(t *testing.T) {
 	p = appendRepair(p, 1000, 300, 256, false, false, 5, []byte("coded symbol"))
 	p = appendMember(p, 255, false, 12)
 	pn, below, fs, err := parsePacket(p)
-	if err != nil || pn != 77 || below != 12 || len(fs) != 9 {
+	if err != nil || pn != 1077 || below != 12 || len(fs) != 9 {
 		t.Fatalf("pn %d, watermark %d below it, %d frames, err %v", pn, below, len(fs), err)
 	}
 	// The reports first, as they are in the packet.
@@ -114,14 +113,14 @@ func TestPacketRoundTrip(t *testing.T) {
 	if m := fs[9]; m.typ != fMember || m.id != 255 || m.off != 12 {
 		t.Fatalf("member: %+v", m)
 	}
-	if first, index, _ := memberOf(pn, fs); first != 65 || index != 255 {
-		t.Fatalf("the packet is number %d of the stripe beginning at %d, want 255 of 65", index, first)
+	if first, index, _ := memberOf(pn, fs); first != 1065 || index != 255 {
+		t.Fatalf("the packet is number %d of the stripe beginning at %d, want 255 of 1065", index, first)
 	}
 	// Its own content is what a stripe holds of it, and reads as a packet.
 	if !bytes.Equal(ownPart(p), p[own:]) {
 		t.Fatal("the packet's own content is not what follows its reports")
 	}
-	if pn, _, fs, err := parsePacket(p[own:]); err != nil || pn != 77 || len(fs) != 8 {
+	if pn, _, fs, err := parsePacket(p[own:]); err != nil || pn != 1077 || len(fs) != 8 {
 		t.Fatalf("the packet without its reports: pn %d, %d frames, err %v", pn, len(fs), err)
 	}
 	// Reports alone have no number.

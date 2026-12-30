@@ -194,7 +194,7 @@ func meshAsk(dir mesh.Dir, method string, body, to any, here func(*mesh.Map) (an
 	c := http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return new(net.Dialer).DialContext(ctx, "unix", meshSocket(string(dir)))
 	}}}
-	r, _ := http.NewRequest(method, "http://server/v1/map", bytes.NewReader(b))
+	r, _ := http.NewRequest(method, "http://localhost/v1/map", bytes.NewReader(b))
 	if resp, err := c.Do(r); err == nil {
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {

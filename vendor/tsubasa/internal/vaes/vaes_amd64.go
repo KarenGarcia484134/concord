@@ -22,6 +22,9 @@ func xor512(t *table, dst, src *byte, n int, nonce *[nonceSize]byte)
 func xor256(t *table, dst, src *byte, n int, nonce *[nonceSize]byte, last *[32]byte)
 
 //go:noescape
+func xor128(t *table, dst, src *byte, n int, nonce *[nonceSize]byte, last *[32]byte)
+
+//go:noescape
 func seal512(t *table, dst, src *byte, n int, nonce *[nonceSize]byte, aad *[16]byte, na int, tag *[tagSize]byte)
 
 //go:noescape
@@ -33,15 +36,23 @@ func seal256(t *table, dst, src *byte, n int, nonce *[nonceSize]byte, aad *[16]b
 //go:noescape
 func open256(t *table, dst, src *byte, n int, nonce *[nonceSize]byte, aad *[16]byte, na int, tag *[tagSize]byte, last *[32]byte, rest int)
 
-// width is of the registers in use: 512, 256, or 0 where the processor has
-// neither form. (x/sys/cpu reports AVX2 only where the system keeps the wide
+//go:noescape
+func seal128(t *table, dst, src *byte, n int, nonce *[nonceSize]byte, aad *[16]byte, na int, tag *[tagSize]byte, last *[32]byte, rest int)
+
+//go:noescape
+func open128(t *table, dst, src *byte, n int, nonce *[nonceSize]byte, aad *[16]byte, na int, tag *[tagSize]byte, last *[32]byte, rest int)
+
+// width is of the registers in use: 512, 256, 128, or 0 where the processor has
+// no AES. (x/sys/cpu reports AVX2 only where the system keeps the wide
 // registers across switches of thread.)
 var width = func() int {
 	x := &cpu.X86
 	const both = 1<<9 | 1<<10 // VAES, VPCLMULQDQ
 	switch {
-	case !x.HasAVX2 || !x.HasAES || cpuid7()&both != both:
+	case !x.HasAES || !x.HasPCLMULQDQ || !x.HasSSSE3 || !x.HasSSE41:
 		return 0
+	case !x.HasAVX2 || cpuid7()&both != both:
+		return 128
 	case x.HasAVX512F && x.HasAVX512BW && x.HasAVX512VL && x.HasBMI2:
 		return 512
 	}

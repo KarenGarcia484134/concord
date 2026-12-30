@@ -46,6 +46,9 @@ func (t *tally) weather() weather {
 		return weather{clump: 1}
 	}
 	p := t.lost / t.n
+	if p >= 1 { // and does not vary
+		return weather{loss: 1, clump: 1}
+	}
 	return weather{loss: p, clump: max(1, t.off/(t.n*p*(1-p)))}
 }
 
@@ -88,6 +91,13 @@ func (f *fates) went(n uint64, now time.Time) {
 	}
 	f.gap += (min(gap, 0.02) - f.gap) / 32
 	f.last, f.sent = now, max(f.sent, n)
+	f.mu.Unlock()
+}
+
+// pass has nothing be judged by what becomes of those that have gone so far.
+func (f *fates) pass() {
+	f.mu.Lock()
+	f.judged = f.sent
 	f.mu.Unlock()
 }
 

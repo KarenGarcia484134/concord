@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -22,6 +23,10 @@ import (
 // that is said as well. It is for the clients that have a password, and not for the other
 // nodes: one of those that goes out here has named this one, and goes out by this one's
 // line. A client's ping goes to no other node.
+//
+// By a stream as by a packet: what a stream asks for that is not on the internet is answered
+// here, as on a server with no such way out. (All that a client asked for went to the other
+// node, which took it for this node's own asking: for a port of its own, for its tsubasa.)
 
 // ByName is what of a name says which nodes a way out is by: NAME, or BY>NAME, in at the
 // one and out at the other. by is zero for the first.
@@ -130,6 +135,14 @@ func (w *clientsWay) dial(ctx context.Context, network, addr string) (net.Conn, 
 		return nil, errNoWay
 	}
 	return exitDialer{e}.DialContext(ctx, network, addr)
+}
+
+// forInternet says whether what a client's stream asks for is a host and a port there. The other
+// words by which one node asks another (asked.go) have no host, or no port.
+func forInternet(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	a, _ := netip.ParseAddr(host)
+	return err == nil && host != "" && port != "" && (!a.IsValid() || open(a))
 }
 
 // takes a client's packet, if it is for the internet.

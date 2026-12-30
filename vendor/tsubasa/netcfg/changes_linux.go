@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build !android
+
 package netcfg
 
 import (
@@ -16,7 +18,7 @@ func hearChanges(changed func()) (func(context.Context), error) {
 	const groups = unix.RTMGRP_LINK | unix.RTMGRP_IPV4_IFADDR | unix.RTMGRP_IPV4_ROUTE | unix.RTMGRP_IPV6_IFADDR | unix.RTMGRP_IPV6_ROUTE
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: groups}); err != nil {
 		unix.Close(fd)
-		return nil, err // Android keeps it from applications
+		return nil, err
 	}
 	return hearSocket(fd, func([]byte) bool { return true }, changed), nil
 }

@@ -5,11 +5,9 @@
 package fec
 
 import (
-	"math"
 	"runtime"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -92,47 +90,13 @@ func amxKernels() []kernel {
 		mul: func(dst, src []byte, c byte) {
 			mulNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		},
-		group: 3, many: sumAMX}}
+		group: 3, one: true, few: 5}}
 }
 
 func init() {
 	if kernels[0].usable {
-		kernels[0].from = amxFrom()
+		settle(&kernels[0].from, 16, 128, 3)
 	}
-}
-
-// amxFrom is how many sources there have to be for AMX to be the faster. A
-// block costs it more to begin and end, and a source less, but how much differs
-// from one of Apple's processors to the next: so both ways are timed, with few
-// sources and with many, a tenth of a millisecond in all, and are taken to
-// meet where the lines through those times do.
-func amxFrom() int {
-	const few, many, n = 16, 128, 1400
-	srcs, row := make([][]byte, many), make([]byte, many)
-	for i := range srcs {
-		srcs[i], row[i] = make([]byte, n), byte(i+2)
-	}
-	dsts, rows := [][]byte{make([]byte, n), make([]byte, n), make([]byte, n)}, [][]byte{row, row, row}
-	least := func(sum func(dsts, srcs, coeffs [][]byte, at, n int), k int) time.Duration {
-		least := time.Hour
-		for range 5 {
-			t := time.Now()
-			sum(dsts, srcs[:k], rows, 0, n)
-			least = min(least, time.Since(t))
-		}
-		return least
-	}
-	return meet(few, many, least(sumPMULL, few), least(sumPMULL, many), least(sumAMX, few), least(sumAMX, many))
-}
-
-// meet is from where on b is less than a, of which each is a line: at few and
-// at many it is what is given.
-func meet(few, many int, aFew, aMany, bFew, bMany time.Duration) int {
-	gain := (aMany - aFew) - (bMany - bFew)
-	if gain <= 0 {
-		return math.MaxInt
-	}
-	return max(few, few+1+int((bFew-aFew)*time.Duration(many-few)/gain))
 }
 
 // Whether the processor runs AMX is found by running it: with SIGILL caught

@@ -3,7 +3,8 @@
 
 // gen writes vaes_amd64.s: AES-256 in counter mode, and GCM over it, of one
 // message no longer than a packet, with the wide AES and carry-less multiply
-// instructions: in 512-bit registers, and in 256-bit ones.
+// instructions, in 512-bit registers and in 256-bit ones, and with those of one
+// block, which every processor with AES has.
 package main
 
 import (
@@ -14,7 +15,41 @@ import (
 
 var b strings.Builder
 
-func w(f string, a ...any) { fmt.Fprintf(&b, f+"\n", a...) }
+// old is whether what is written now is for processors that have not even AVX.
+var old bool
+
+func w(f string, a ...any) {
+	for _, l := range strings.Split(fmt.Sprintf(f, a...), "\n") {
+		if old && strings.HasPrefix(l, "\tV") {
+			l = sse(l)
+		}
+		b.WriteString(l + "\n")
+	}
+}
+
+// sse is an instruction in the encoding of before AVX. That puts the result where the second of
+// what it is made of was, which is brought there first, and takes from memory only what begins at
+// a multiple of 16 bytes: the rest comes by way of X12, which is free wherever it is wanted.
+func sse(l string) string {
+	op, of, _ := strings.Cut(l[2:], " ")
+	if n, ok := map[string]string{"MOVDQU": "MOVOU", "PSLLDQ": "PSLLO", "PSRAD": "PSRAL"}[op]; ok {
+		op = n
+	}
+	a := strings.Split(strings.TrimSpace(of), ", ")
+	switch op {
+	case "MOVOU", "MOVQ", "PSHUFD", "AESKEYGENASSIST":
+		return "\t" + op + " " + strings.Join(a, ", ")
+	}
+	first, second, to := a[:len(a)-2], a[len(a)-2], a[len(a)-1]
+	bring := ""
+	if m := &first[len(first)-1]; strings.HasSuffix(*m, "(SI)") || strings.HasSuffix(*m, "(DI)") || strings.HasSuffix(*m, "(SP)") {
+		bring, *m = "\tMOVOU "+*m+", X12\n", "X12"
+	}
+	if second != to {
+		bring += "\tMOVOU " + second + ", " + to + "\n"
+	}
+	return bring + "\t" + op + " " + strings.Join(append(first, to), ", ")
+}
 
 // Offsets in a key's block (see table in vaes.go).
 const (
@@ -41,18 +76,23 @@ func main() {
 //
 // Each block to be hashed is multiplied with its power of H, the products are
 // added up over the whole message, and reduced once.
+//
+// The last form is in the encoding of before AVX: small processors have AES and
+// no AVX.
 `)
 	data("rev", 0x08090a0b0c0d0e0f, 0x0001020304050607, 0x08090a0b0c0d0e0f, 0x0001020304050607)
 	data("poly", 1, 0xc200000000000000, 1, 0xc200000000000000)
-	data("ones", 0, 0, 0, 0, ^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0))
+	data("ones", ^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0), 0, 0, 0, 0)
 	var n []uint64
 	for i := range uint64(blocks + 2) { // they are read four at a time, the last of them past the message
 		n = append(n, 0, i<<56)
 	}
 	data("ctrs", n...)
 	w("\n// func cpuid7() (ecx uint32)\nTEXT ·cpuid7(SB), NOSPLIT, $0-4\n\tMOVL $7, AX\n\tXORL CX, CX\n\tCPUID\n\tMOVL CX, ecx+0(FP)\n\tRET")
+	old = true
 	expand()
-	for _, v := range []*width{wide, half} {
+	for _, v := range []*width{wide, half, narrow} {
+		old = v == narrow
 		v.ctr()
 		v.gcm("seal", false)
 		v.gcm("open", true)
@@ -93,7 +133,7 @@ func emit(lists ...steps) {
 	}
 }
 
-// width is what the two differ in. Both work on turns of 256 bytes.
+// width is what the three differ in.
 type width struct {
 	name  string // the functions' names end so
 	z     string // the registers
@@ -110,7 +150,13 @@ var wide = &width{name: "512", z: "Z", bytes: 64, regs: 4, base: 11, lo: 4, mid:
 	key: func(k int) string { return fmt.Sprintf("Z%d", 16+k) }, rev: "Z9"}
 
 var half = &width{name: "256", z: "Y", bytes: 32, regs: 8, base: 8, lo: 9, mid: 10, hi: 11, t0: 12, t1: 13, t2: 14,
-	key: func(k int) string { return fmt.Sprintf("%d(AX)", keys*k) }, rev: "Y15"}
+	key: func(k int) string { return fmt.Sprintf("%d(AX)", keys*k) }, rev: "rev<>(SB)"}
+
+var narrow = &width{name: "128", z: "X", bytes: 16, regs: 8, base: 8, lo: 9, mid: 10, hi: 11, t0: 12, t1: 13, t2: 14,
+	key: half.key, rev: half.rev}
+
+// turn is how many bytes are done at once.
+func (v *width) turn() int { return v.bytes * v.regs }
 
 func (v *width) xor() string {
 	if v == wide {
@@ -126,15 +172,21 @@ func (v *width) mov() string {
 	return "VMOVDQU"
 }
 
-// cipher is the rounds after the first over n registers from 0 on.
+// cipher is the rounds after the first over n registers from 0 on. A round key in
+// memory is read once for all of them: two loads a cycle would hold up the AES.
 func (v *width) cipher(n int) (s steps) {
 	for k := 1; k <= 14; k++ {
+		key := v.key(k)
+		if v != wide && n > 1 {
+			s.add("VMOVDQU %s, %s15", key, v.z)
+			key = v.z + "15"
+		}
 		for r := range n {
 			op := "VAESENC"
 			if k == 14 {
 				op = "VAESENCLAST"
 			}
-			s.add("%s %s, %s%d, %s%d", op, v.key(k), v.z, r, v.z, r)
+			s.add("%s %s, %s%d, %s%d", op, key, v.z, r, v.z, r)
 		}
 	}
 	return s
@@ -165,10 +217,10 @@ func (v *width) times(off int, reg string) (s steps) {
 
 // hash is a turn of data at off(reg) into the products.
 func (v *width) hash(reg string, off int) (s steps) {
-	if v == half {
+	if v != wide {
 		for i := range 8 {
-			s.add("VMOVDQU %d(%s), Y12\nVPSHUFB Y15, Y12, Y12", off+32*i, reg)
-			s = append(s, v.times(32*i, "R8")...)
+			s.add("VMOVDQU %d(%s), %s12\nVPSHUFB %s, %[3]s12, %[3]s12", off+v.bytes*i, reg, v.z, v.rev)
+			s = append(s, v.times(v.bytes*i, "R8")...)
 		}
 	} else {
 		// Two registers' products are added in one instruction.
@@ -182,7 +234,7 @@ func (v *width) hash(reg string, off int) (s steps) {
 			s.add("VPTERNLOGQ $0x96, Z14, Z7, Z4\nVPTERNLOGQ $0x96, Z13, Z12, Z6\nVPTERNLOGQ $0x96, Z10, Z31, Z5")
 		}
 	}
-	s.add("ADDQ $256, R8")
+	s.add("ADDQ $%d, R8", v.turn())
 	return s
 }
 
@@ -194,26 +246,24 @@ func (v *width) start() {
 			w("\tVBROADCASTI32X4 %d(AX), Z%d", keys*k, 16+k)
 		}
 		w("\tVBROADCASTI32X4 rev<>(SB), Z9")
-	} else {
-		w("\tVMOVDQU rev<>(SB), Y15")
 	}
 	w("\tVMOVQ (DX), X%[1]d\n\tVPINSRD $2, 8(DX), X%[1]d, X%[1]d\n\tVPXOR (AX), X%[1]d, X%[1]d", v.base)
-	if v == wide {
+	switch v {
+	case wide:
 		w("\tVSHUFI32X4 $0, Z%[1]d, Z%[1]d, Z%[1]d", v.base)
-	} else {
+	case half:
 		w("\tVINSERTI128 $1, X%[1]d, Y%[1]d, Y%[1]d", v.base)
 	}
 }
 
-// gcm: n is the bytes of whole registers in the 256-bit form, and the up to
-// 31 after them, rest of them, are at last, with zeros behind them, in and
-// out; in the 512-bit form n is all of them. aad is 16 bytes, with zeros behind
-// the na, 0 to 16, that count.
+// gcm: n is the bytes of whole registers, and those after them, rest of them, are
+// at last, with zeros behind them, in and out; in the 512-bit form n is all of them.
+// aad is 16 bytes, with zeros behind the na, 0 to 16, that count.
 func (v *width) gcm(name string, open bool) {
 	name += v.name
 	args := "t *table, dst, src *byte, n int, nonce *[12]byte, aad *[16]byte, na int, tag *[16]byte"
 	size := 64
-	if v == half {
+	if v != wide {
 		args += ", last *[32]byte, rest int"
 		size += 16
 	}
@@ -235,7 +285,7 @@ func (v *width) gcm(name string, open bool) {
 	// R8 is the first block's power, with one left below the last for the
 	// lengths. The data authenticated alone has the one above it.
 	w("\tMOVQ CX, BX")
-	if v == half {
+	if v != wide {
 		w("\tADDQ rest+72(FP), BX")
 	}
 	w("\tLEAQ 15(BX), R8\n\tANDQ $-16, R8\n\tNEGQ R8\n\tLEAQ %d(AX)(R8*1), R8", pow(1))
@@ -250,19 +300,19 @@ func (v *width) gcm(name string, open bool) {
 		for r := range v.regs {
 			w("\t%s %s%d, %d(DI)", v.mov(), v.z, r, v.bytes*r)
 		}
-		w("\tADDQ $256, SI\n\tADDQ $256, DI\n\tSUBQ $256, CX")
+		w("\tADDQ $%[1]d, SI\n\tADDQ $%[1]d, DI\n\tSUBQ $%[1]d, CX", v.turn())
 	}
-	w("\tCMPQ CX, $256\n\tJB   %srest", name)
+	w("\tCMPQ CX, $%d\n\tJB   %srest", v.turn(), name)
 	if open {
 		w("%sturn:", name)
 		turn(v.hash("SI", 0))
-		w("\tCMPQ CX, $256\n\tJAE  %sturn", name)
+		w("\tCMPQ CX, $%d\n\tJAE  %sturn", v.turn(), name)
 	} else {
 		turn(nil)
-		w("\tCMPQ CX, $256\n\tJB   %slast\n%sturn:", name, name)
-		turn(v.hash("DI", -256)) // what the turn before made
-		w("\tCMPQ CX, $256\n\tJAE  %sturn\n%slast:", name, name)
-		emit(v.hash("DI", -256))
+		w("\tCMPQ CX, $%d\n\tJB   %[2]slast\n%[2]sturn:", v.turn(), name)
+		turn(v.hash("DI", -v.turn())) // what the turn before made
+		w("\tCMPQ CX, $%d\n\tJAE  %[2]sturn\n%[2]slast:", v.turn(), name)
+		emit(v.hash("DI", -v.turn()))
 	}
 	w("%srest:", name)
 	one := func(in string, mask, out func(r int) string) {
@@ -293,47 +343,41 @@ func (v *width) gcm(name string, open bool) {
 		w("\tADDQ R12, SI\n\tADDQ R12, DI\n\tSUBQ R12, CX\n\tJNZ  %spart", name)
 	} else {
 		w("\tTESTQ CX, CX\n\tJZ   %sodd\n%spart:", name, name)
-		one("VMOVDQU (SI), Y1", func(int) string { return "" }, func(r int) string { return fmt.Sprintf("VMOVDQU Y%d, (DI)", r) })
-		w("\tADDQ $32, SI\n\tADDQ $32, DI\n\tSUBQ $32, CX\n\tJNZ  %spart", name)
-		w("%sodd:\n\tMOVQ rest+72(FP), R12\n\tTESTQ R12, R12\n\tJZ   %sdone\n\tMOVQ last+64(FP), DI\n\tLEAQ ones<>+32(SB), R13\n\tSUBQ R12, R13\n\tVMOVDQU (R13), Y2", name, name)
-		one("VMOVDQU (DI), Y1", func(r int) string { return fmt.Sprintf("VPANDN Y%d, Y2, Y%d", r, r) }, func(r int) string { return fmt.Sprintf("VMOVDQU Y%d, (DI)", r) })
+		out := func(r int) string { return fmt.Sprintf("VMOVDQU %s%d, (DI)", v.z, r) }
+		one("VMOVDQU (SI), "+v.z+"1", func(int) string { return "" }, out)
+		w("\tADDQ $%[1]d, SI\n\tADDQ $%[1]d, DI\n\tSUBQ $%[1]d, CX\n\tJNZ  %[2]spart", v.bytes, name)
+		w("%sodd:\n\tMOVQ rest+72(FP), R12\n\tTESTQ R12, R12\n\tJZ   %sdone\n\tMOVQ last+64(FP), DI\n\tLEAQ ones<>+32(SB), R13\n\tSUBQ R12, R13\n\tVMOVDQU (R13), %[3]s2", name, name, v.z)
+		one("VMOVDQU (DI), "+v.z+"1", func(r int) string { return fmt.Sprintf("VPAND %s2, %[1]s%d, %[1]s%[2]d", v.z, r) }, out)
 	}
 	w("%sdone:", name)
 	// The lengths, in bits.
 	w("\tSHLQ $3, BX\n\tSHLQ $3, R10\n\tVMOVQ BX, X%[1]d\n\tVPINSRQ $1, R10, X%[1]d, X%[1]d", v.t0)
 	emit(v.times(pow(1), "AX"))
-	v.reduce(true)
+	v.reduce()
 	w(`	VPSHUFB rev<>(SB), X%[1]d, X%[1]d
 	VPXOR 0(SP), X%[1]d, X%[1]d
 	MOVQ tag+56(FP), DX
-	VMOVDQU X%[1]d, (DX)
-	VZEROUPPER
-	RET`, v.hi)
+	VMOVDQU X%[1]d, (DX)`, v.hi)
+	v.leave()
 }
 
-// reduce makes the products the hash, in hi: of each block alone, or folded,
-// of all of them together.
-func (v *width) reduce(fold bool) {
+// reduce makes the products, all of them together, the hash, in hi.
+func (v *width) reduce() {
 	p := []int{v.lo, v.mid, v.hi}
-	if fold {
-		// First, so that one block is reduced.
-		if v == wide {
-			for _, r := range p {
-				w("\tVEXTRACTI64X4 $1, Z%[1]d, Y%[2]d\n\tVPXOR Y%[2]d, Y%[1]d, Y%[1]d", r, v.t2)
-			}
+	if v == wide {
+		for _, r := range p {
+			w("\tVEXTRACTI64X4 $1, Z%[1]d, Y%[2]d\n\tVPXOR Y%[2]d, Y%[1]d, Y%[1]d", r, v.t2)
 		}
+	}
+	if v != narrow {
 		for _, r := range p {
 			w("\tVEXTRACTI128 $1, Y%[1]d, X%[2]d\n\tVPXOR X%[2]d, X%[1]d, X%[1]d", r, v.t2)
 		}
 	}
-	z := "Y"
-	if fold {
-		z = "X"
-	}
-	w("\tVMOVDQU poly<>(SB), %s%d", z, v.t1)
-	w("\tVPXOR %[1]s%[2]d, %[1]s%[3]d, %[1]s%[3]d\n\tVPXOR %[1]s%[4]d, %[1]s%[3]d, %[1]s%[3]d", z, v.lo, v.mid, v.hi)
+	w("\tVMOVDQU poly<>(SB), X%d", v.t1)
+	w("\tVPXOR X%[1]d, X%[2]d, X%[2]d\n\tVPXOR X%[3]d, X%[2]d, X%[2]d", v.lo, v.mid, v.hi)
 	for _, q := range [][2]int{{v.lo, v.mid}, {v.mid, v.hi}} {
-		w("\tVPCLMULQDQ $0x01, %[1]s%[2]d, %[1]s%[3]d, %[1]s%[4]d\n\tVPSHUFD $0x4e, %[1]s%[2]d, %[1]s%[2]d\n\tVPXOR %[1]s%[2]d, %[1]s%[5]d, %[1]s%[5]d\n\tVPXOR %[1]s%[4]d, %[1]s%[5]d, %[1]s%[5]d", z, q[0], v.t1, v.t2, q[1])
+		w("\tVPCLMULQDQ $0x01, X%[1]d, X%[2]d, X%[3]d\n\tVPSHUFD $0x4e, X%[1]d, X%[1]d\n\tVPXOR X%[1]d, X%[4]d, X%[4]d\n\tVPXOR X%[3]d, X%[4]d, X%[4]d", q[0], v.t1, v.t2, q[1])
 	}
 }
 
@@ -351,22 +395,22 @@ func part(name string) {
 %[1]sfull:`, name)
 }
 
-// ctr adds the keystream from number 0. In the 256-bit form n is of whole
-// registers, and the up to 31 bytes after them are at last, in and out.
+// ctr adds the keystream from number 0. But for the 512-bit form n is of whole
+// registers, and the bytes after them are at last, in and out.
 func (v *width) ctr() {
 	name, args, size := "xor"+v.name, "t *table, dst, src *byte, n int, nonce *[12]byte", 40
-	if v == half {
+	if v != wide {
 		args, size = args+", last *[32]byte", size+8
 	}
 	w("\n// func %s(%s)\nTEXT ·%s(SB), NOSPLIT, $0-%d", name, args, name, size)
 	w("\tMOVQ t+0(FP), AX\n\tMOVQ dst+8(FP), DI\n\tMOVQ src+16(FP), SI\n\tMOVQ n+24(FP), CX\n\tMOVQ nonce+32(FP), DX\n\tLEAQ ctrs<>(SB), R14")
 	v.start()
-	w("\tCMPQ CX, $256\n\tJB   %[1]srest\n%[1]sturn:", name)
+	w("\tCMPQ CX, $%d\n\tJB   %[2]srest\n%[2]sturn:", v.turn(), name)
 	emit(append(v.counters(v.regs), v.cipher(v.regs)...))
 	for r := range v.regs {
 		w("\t%[1]s %[2]d(SI), %[3]s%[4]d, %[3]s%[4]d\n\t%[5]s %[3]s%[4]d, %[2]d(DI)", v.xor(), v.bytes*r, v.z, r, v.mov())
 	}
-	w("\tADDQ $256, SI\n\tADDQ $256, DI\n\tSUBQ $256, CX\n\tCMPQ CX, $256\n\tJAE  %[1]sturn\n%[1]srest:", name)
+	w("\tADDQ $%[1]d, SI\n\tADDQ $%[1]d, DI\n\tSUBQ $%[1]d, CX\n\tCMPQ CX, $%[1]d\n\tJAE  %[2]sturn\n%[2]srest:", v.turn(), name)
 	one := func() { emit(append(v.counters(1), v.cipher(1)...)) }
 	if v == wide {
 		w("\tTESTQ CX, CX\n\tJZ   %[1]sdone\n%[1]spart:", name)
@@ -376,19 +420,26 @@ func (v *width) ctr() {
 	} else {
 		w("\tTESTQ CX, CX\n\tJZ   %[1]slast\n%[1]spart:", name)
 		one()
-		w("\tVPXOR (SI), Y0, Y0\n\tVMOVDQU Y0, (DI)\n\tADDQ $32, SI\n\tADDQ $32, DI\n\tSUBQ $32, CX\n\tJNZ  %[1]spart\n%[1]slast:\n\tMOVQ last+40(FP), DI\n\tTESTQ DI, DI\n\tJZ   %[1]sdone", name)
+		w("\tVPXOR (SI), %[2]s0, %[2]s0\n\tVMOVDQU %[2]s0, (DI)\n\tADDQ $%[3]d, SI\n\tADDQ $%[3]d, DI\n\tSUBQ $%[3]d, CX\n\tJNZ  %[1]spart\n%[1]slast:\n\tMOVQ last+40(FP), DI\n\tTESTQ DI, DI\n\tJZ   %[1]sdone", name, v.z, v.bytes)
 		one()
-		w("\tVPXOR (DI), Y0, Y0\n\tVMOVDQU Y0, (DI)\n%sdone:", name)
+		w("\tVPXOR (DI), %[2]s0, %[2]s0\n\tVMOVDQU %[2]s0, (DI)\n%[1]sdone:", name, v.z)
 	}
-	w("\tVZEROUPPER\n\tRET")
+	v.leave()
 }
 
-// expand is for both: the 256-bit instructions every processor of either has.
+func (v *width) leave() {
+	if v != narrow {
+		w("\tVZEROUPPER")
+	}
+	w("\tRET")
+}
+
+// expand is for all of them.
 func expand() {
-	v := half
+	v := narrow
 	w("\n// func expand(t *table, key *[32]byte)\n// The round keys by the processor's own instruction: no table is looked up by\n// a key's bytes. Then the powers of H.")
 	w("TEXT ·expand(SB), NOSPLIT, $0-16\n\tMOVQ t+0(FP), AX\n\tMOVQ key+8(FP), DX\n\tVMOVDQU (DX), X0\n\tVMOVDQU 16(DX), X1")
-	keep := func(r, k int) { w("\tVINSERTI128 $1, X%[1]d, Y%[1]d, Y4\n\tVMOVDQU Y4, %[2]d(AX)", r, keys*k) }
+	keep := func(r, k int) { w("\tVMOVDQU X%d, %d(AX)\n\tVMOVDQU X%[1]d, %[3]d(AX)", r, keys*k, keys*k+16) }
 	keep(0, 0)
 	keep(1, 1)
 	next := func(from, to int, rcon, pick int, k int) {
@@ -420,26 +471,15 @@ func expand() {
 	VPADDQ X0, X0, X0
 	VPOR X3, X0, X0
 	VPXOR X1, X0, X%d`, keys*14, v.hi)
-	store := func(z string, j int) {
-		w("\tVMOVDQU %[1]s%[2]d, %[3]d(AX)\n\tVPSHUFD $0x4e, %[1]s%[2]d, %[1]s5\n\tVPXOR %[1]s%[2]d, %[1]s5, %[1]s5\n\tVMOVDQU %[1]s5, %[4]d(AX)", z, v.hi, pow(j), pow(j)+sums)
+	keepPower := func(at string) { // and its halves added
+		w("\tVMOVDQU X%[1]d, %[2]s\n\tVPSHUFD $0x4e, X%[1]d, X5\n\tVPXOR X%[1]d, X5, X5\n\tVMOVDQU X5, %[3]d%[2]s", v.hi, at, sums)
 	}
-	times := func(at int) { // Y6 and Y7: a power, twice over, and its sum
-		w("\tVBROADCASTI128 %d(AX), Y6\n\tVBROADCASTI128 %d(AX), Y7", pow(at), pow(at)+sums)
-	}
-	step := func() {
-		w("\tVPCLMULQDQ $0x00, Y6, Y%[3]d, Y%[1]d\n\tVPCLMULQDQ $0x00, Y7, Y5, Y%[2]d\n\tVPCLMULQDQ $0x11, Y6, Y%[3]d, Y%[3]d", v.lo, v.mid, v.hi)
-		v.reduce(false)
-	}
-	store("X", 1)
-	times(1)
-	step()
-	store("X", 2)
-	// Then two at a time, each the two before them times H^2.
-	times(2)
-	w("\tVMOVDQU %d(AX), Y%d\n\tVMOVDQU %d(AX), Y5", pow(2), v.hi, pow(2)+sums)
-	for j := 4; j <= blocks; j += 2 {
-		step()
-		store("Y", j)
-	}
-	w("\tVZEROUPPER\n\tRET")
+	w("\tLEAQ %d(AX), R8", pow(1))
+	keepPower("(R8)")
+	w("\tVMOVDQU X%d, X6\n\tVMOVDQU X5, X7\n\tMOVQ $%d, CX\npower:", v.hi, blocks-1) // each the one before times H
+	w("\tVPCLMULQDQ $0x00, X6, X%[3]d, X%[1]d\n\tVPCLMULQDQ $0x00, X7, X5, X%[2]d\n\tVPCLMULQDQ $0x11, X6, X%[3]d, X%[3]d", v.lo, v.mid, v.hi)
+	v.reduce()
+	w("\tSUBQ $16, R8")
+	keepPower("(R8)")
+	w("\tDECQ CX\n\tJNZ  power\n\tRET")
 }

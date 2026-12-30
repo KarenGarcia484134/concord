@@ -69,7 +69,7 @@ func setUDPBuffers(c *net.UDPConn) {
 	}
 	if room := roomOf(c); room > 0 && room < enoughRoom {
 		saidRoom.Do(func() {
-			log.Printf("tsubasa: this system lets a UDP socket hold %d kB and no more (net.core.rmem_max), and loses what comes faster than it is read: %s says how to give it more", room>>11, whenSlow)
+			log.Printf("tsubasa: this system lets a UDP socket hold %d kB and no more (net.core.rmem_max, which its host sets for a container), and loses what comes faster than it is read: %s says how to give it more", room>>11, whenSlow)
 		})
 	}
 }

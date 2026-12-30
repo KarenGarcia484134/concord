@@ -31,17 +31,20 @@ that they matter.
 | Threat | Mechanism | Status |
 |---|---|---|
 | Read/modify traffic | X25519 ephemeral DH → HKDF → AES-256-GCM AEAD per datagram | ✓ implemented |
-| Offline password guessing from a recorded handshake | the key is Argon2id(password), 64 MiB and three passes a guess | ✓ + test (a weak password still falls, only slower) |
+| Offline password guessing from a recorded handshake | the key is Argon2id(password), 64 MiB and three passes a guess | ✓ + test (a weak password still falls, only slower; and as the two ends share nothing but the password the salt is the same for everybody, so that a list of weak ones worked out once serves against all) |
 | A recorded session, read later by someone who can break X25519 | the session keys mix in the pre-shared key, so the password is needed as well; and every session then moves to keys that also need ML-KEM-768 broken, so that learning the password later (or sharing it) is not enough either | ✓ + test (authentication is still the password's: this is secrecy of what was recorded, not protection against an active attacker with a quantum computer and the password) |
 | Replay (data) | per-session monotonic counter, replay window checked **after** AEAD verifies | ✓ + test |
 | Replay/stale handshake | responder tracks seen ephemeral keys + a ±120 s timestamp window (`ErrReplay`/`ErrStale`) | ✓ + test |
-| Active probing | server returns **zero bytes** to any garbage / bad-auth / replayed / stale packet (`relay_probe_test.go`) | ✓ + test |
+| Active probing | server returns **zero bytes** to any garbage / bad-auth / replayed / stale packet | ✓ + test |
 | Passive classification (entropy, fixed bytes) | obfs layer: what the encryption leaves in the clear, a packet's header, goes under a keystream, and a handshake's datagrams whole, so no two datagrams share fixed bytes; over UDP a datagram is uniformly random, and under TCP headers it begins like a TLS application-data record (`\x17\x03\x03` + length), since a TCP flow that begins with random bytes is blocked in places | ✓ implemented |
 | Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`, the client's): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake; the server's own system answers everyone who connects, a client is known by the sealed part of its hello, and any other connection is given to the site's TCP port as it is, from its first byte | ✓ + tests; fetched through with an HTTP/3 client on a real path; the site over TCP between network namespaces, told from the site itself by nothing that was asked of both |
 | Length/timing "drop window" | self-calibrated pad-up/split keeps wire datagrams out of a path's known drop range | ✓ implemented |
+| Traffic led around the tunnel by the network the client is on, whose DHCP gives it a route (CVE-2024-3661) | the system says of every route that comes; one that would take out what the tunnel is to have is covered by two narrower ones that lead into it | ✓ + test on Linux (elsewhere the same code, not tried against such a network; a packet or two may go before it is covered, 7 to 25 ms after) |
+| Somebody on the client's own network who speaks to its address in the tunnel, and learns of the connections there or puts something into one (CVE-2019-14899) | on Linux a packet for that address which did not come by the tunnel is turned away by a rule of the client's | ✓ + test (macOS and FreeBSD: nothing yet) |
 | Another program put in the place of this one by its own `-update` | it takes what the author has signed (Ed25519, over the sums of a release's archives) and what is newer than itself; who hosts it, carries it or asks for it makes no difference | ✓ + test (whoever has the key can sign anything: it is on no server, nor with the account that publishes) |
+| Another user or program of the same machine, giving a server or yamabiko orders | they are given by a socket file, which the system opens to who may write the configuration; at an address and port, where nobody says who asks, there is only what tells how it does | ✓ + test (a web page can use neither) |
 | Untrusted-input parsing | the parsers of the obfuscation, the handshake, the QUIC and TLS forms, frames, streams, a network's map, IP, DNS and subscriptions are fuzzed (no panic/OOB) | ✓ `Fuzz*` in the packages' tests |
-| UDP blocked/throttled | fake-TCP: the same packets under TCP headers; with `-transport auto` as one more path of the session, which the traffic goes over to within two seconds when UDP answers nothing | implemented + live-tested on a real international path (see below) |
+| UDP blocked/throttled | fake-TCP: the same packets under TCP headers; with `-transport auto` as one more path of the session, which the traffic goes over to when UDP answers nothing: after two seconds where little is lost, later where much is, and five where the session has not begun | implemented + live-tested on a real international path (see below) |
 
 ## What is NOT defended (gaps)
 
@@ -64,11 +67,16 @@ that they matter.
   reviewed construction (Noise). It has PFS (ephemeral keys) and the replay/
   timestamp defenses above, but **it has not had a cryptographic review** —
   recommended before trusting it widely. (`crypto`.)
-- **AES-256-GCM of the project's own, on some processors.** With wide AES
-  and carry-less multiply instructions (VAES and VPCLMULQDQ: Intel from Ice
-  Lake, 2019, and AMD from Zen 3, 2020), packets are sealed and opened by
-  assembly written here (`internal/vaes`), not by the Go standard library,
-  which has no code for them. It is tested against the standard library's, byte for byte, and has
+- **A session keeps its keys until it is made anew.** Under a look that is within a day, and with
+  `-hop` after as long as that says; else it is when an end begins again or the network between
+  them has another made. Who gets into a machine can read what they have recorded of a session
+  that is up there, from its start.
+- **AES-256-GCM of the project's own, on x86.** Wherever the processor has AES
+  instructions, the wide ones (VAES and VPCLMULQDQ: Intel from Ice Lake, 2019, and
+  AMD from Zen 3, 2020) or, after 313.71, those of one block (nearly all from 2011
+  on), packets are sealed and opened by assembly written here (`internal/vaes`), not by
+  the Go standard library, which has no code for the first and is slower with the
+  second. It is tested against the standard library's, byte for byte, and has
   had no outside review. Build with `-tags purego` to have the standard
   library's everywhere; the two speak to each other.
 - **DNS leaks (mode-dependent).** yamabiko's TUN mode hands the TUN adapter
@@ -78,8 +86,7 @@ that they matter.
   adapter's resolver when the tunnel's do not answer. A resolver the
   application picks itself (a LAN address, or one in the ranges
   `route.domestic` keeps outside the tunnel) is reached directly. `tsubasa-tun` configures no DNS.
-  The `smart` app bucket steers its apps' DNS to `apps.smart-dns` through the
-  tunnel. The proxy resolves domains through the tunnel too, with Go's own
+  The proxy resolves domains through the tunnel too, with Go's own
   resolver over a connection inside it (`apps.smart-dns`): the system's
   resolver is not asked, though its hosts file is read.
 - **IPv6 is refused unless it is asked for.** yamabiko routes the host's
@@ -106,7 +113,9 @@ that they matter.
   refused as a replay.
   The ClientHello is a capture of one browser version and must be renewed as
   browsers change. The server name in it is readable on the path, as a
-  browser's is: if that name is blocked there, so is the session.
+  browser's is. If that name is blocked there the session goes on at another port of the
+  server, in another name, after a second or two; where the server has no port to spare it
+  stands still for as long as the block lasts.
 - **The look's relay is bounded, not harmless.** A server forwards
   strangers' QUIC flights to the site it was given, or else to the one a
   client's look asks for, from its own address: whoever holds a password can
@@ -115,8 +124,9 @@ that they matter.
   sending to a connection ID the site chose) it is sent at most three times
   what it sent, which is the limit a QUIC server keeps and bounds reflection
   to that factor; it does not prevent it. The check rests on the site's
-  connection IDs being unpredictable. The relay holds at most 1024 flows, each
-  for 30 s of silence, and refuses new senders beyond that. Over TCP it carries
+  connection IDs being unpredictable. The relay holds at most 1024 flows, whichever
+  sites they are to, each for 30 s of silence and in some 8 kB, and refuses new
+  senders beyond that. Over TCP it carries
   512 connections at once, whose senders have shown where they are by the
   handshake. The site sees the
   server's address as the client of whatever a stranger sends through it.
@@ -137,6 +147,17 @@ that they matter.
   project.** They are specified in `PROTOCOL.md` so that they can be.
 - **Metadata at the exit.** The exit sees the real destinations (it's the NAT).
   Chained relays reduce this; a single exit does not.
+  It does not reach what listens on a client's machine: yamabiko lets in what answers
+  something, a UDP port once something has gone out by it, and nothing that begins
+  a connection (`let-in = true` lets that in too, for a server with
+  `-client-to-client`). `tsubasa-tun -mode client`, which may join two networks, lets
+  all of it in.
+- **A client reaches what the server's host does.** It goes out under the host's
+  address, to the internet and to the networks the host is on, private ones too: for
+  some that is what the server is for. What listens on the host's loopback alone it
+  does not reach, nor the few addresses at which a cloud tells a machine who it is and
+  gives it the passwords of what it may do there. Who serves others from inside a
+  network of their own keeps them out of that by the host's firewall.
 - **The nodes of a network trust those that may bring machines in, and all see its
   map.** Whoever gets into a machine that may (`admit`: by default those you sit at)
   can bring in others, and put out all that came after it, until one that came
@@ -146,20 +167,23 @@ that they matter.
   node knows of every other its name, its addresses inside and
   outside, and how far each is from each. A node that hands on the others'
   sessions (`relay`) cannot read them; it sees which two talk, when, and how
-  much. A node that is taken out is refused by each of the others once that one
+  much. A client may come to one server by another (`to` in `-peers`): that one sees where
+  it comes from, under which password, when, and how much; its own server sees what it does,
+  and not where from. A node that is taken out is refused by each of the others once that one
   has heard of it, and not before. One that may see to the others (`manage`, the same
-  ones by default) changes their settings, reads their logs and sends their traffic out
+  ones by default) changes their settings, reads their logs, has the passwords that a
+  server's link and a yamabiko's configuration hold, and sends their traffic out
   elsewhere; what it has them run is their own program, and a release that the author has
-  signed.
+  signed. Who is in the network, and as what, they do not sign for it.
 
 ## Operational guidance
 
 - Clients of public servers: enable obfs (`obfs.enabled = true`), and leave its
   prefix to the wire (no `obfs.prefix`, no `-obfs-prefix`). Or have the
-  server listen on UDP port 443 and give the clients the QUIC look with a real
-  HTTP/3 site's name (`-look quic -look-name NAME`), where that is what a path
-  expects to see; choose a site whose name a client could plausibly ask the
-  server's address for. `-look-site NAME:443` at the server besides makes it
+  server listen on UDP port 443 and give the clients the QUIC look (`-look quic`),
+  where an HTTP/3 connection to a site is what a path expects to see. The client chooses the
+  site; best is one whose name it could plausibly ask the server's address for, given with
+  `-look-name`. `-look-site NAME:443` at the server besides makes it
   that site from its start on, before a client has come.
 - A server on Linux that may change the host's nftables adds a table of its own,
   by which what strangers send is let in at 1000 packets a second from each
@@ -175,7 +199,8 @@ that they matter.
   has to be its alone. A Windows client sends it through
   WinDivert, a third-party kernel driver loaded as administrator. It is given
   only the inbound segments of the one flow, but a driver has the kernel's
-  privileges: take it from the official release and check its signature.
+  privileges: take it from the official release and check its signature. A Mac client
+  needs root and no driver: it reads by a capture (BPF), of the one flow alone.
 - Treat subscription URLs as trusted input (they carry per-node credentials).
 - Keep the PSK out of share-links you post publicly.
 

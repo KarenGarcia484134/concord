@@ -28,8 +28,10 @@ type Rate struct {
 	minAt   time.Time
 	own     time.Duration // how long a queue this sender may have: what minRTT was when last asked (ProbeRTT)
 	least   windowedMin   // the shortest of the last ten to twenty seconds, whatever minRTT is taken for
-	// The shortest round trip of the last round, and of the one under way.
+	// The shortest round trip of the last round, and of the one under way; and how much longer
+	// than at its shortest the way back took in them, at the least.
 	trip, tripNow time.Duration
+	back, backNow time.Duration
 	lastRTT       time.Duration // the last sample, and when its packet went
 	lastSent      time.Time
 
@@ -222,6 +224,14 @@ type rateSample struct {
 // onAck folds in a report: delivered is the connection's delivered bytes after it,
 // inflight the bytes still unacknowledged.
 func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight int) {
+	inflight -= b.unheard()
+	back := time.Duration(0)
+	if rs.out > 0 {
+		// What the way back takes beyond its shortest is no queue of this sender's, and the
+		// path is no longer for it: an upload goes there beside the download.
+		back = max(rs.rtt-rs.out, 0)
+		rs.rtt -= back
+	}
 	if rs.out > 0 && (b.roundMinRTT == 0 || rs.out < b.roundMinRTT) {
 		b.roundMinRTT = rs.out
 	}
@@ -231,8 +241,11 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 	if rs.out > 0 && b.mode == bbrProbeBW && b.cycleIdx < 2 && rs.queue > b.qProbe {
 		b.qProbe = rs.queue
 	}
-	if rs.rtt > 0 && (b.tripNow == 0 || rs.rtt < b.tripNow) {
-		b.tripNow = rs.rtt
+	if rs.rtt > 0 {
+		if b.tripNow == 0 {
+			b.tripNow, b.backNow = rs.rtt, back
+		}
+		b.tripNow, b.backNow = min(b.tripNow, rs.rtt), min(b.backNow, back)
 	}
 	if rs.out > 0 && b.sentFor > 0 {
 		if !rs.cruised {
@@ -255,6 +268,7 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 		}
 		if b.tripNow > 0 {
 			b.trip, b.tripNow = b.tripNow, 0
+			b.back = b.backNow
 		}
 		b.prevRound, b.lastRound = b.lastRound, 0
 		if d := now.Sub(b.roundAt); !b.roundAt.IsZero() && d > 0 {
@@ -307,7 +321,7 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 	// the first after a pause -- is the path as it is.
 	stale := b.minRTT > 0 && now.Sub(b.minAt) > minRTTWindow
 	if rs.rtt > 0 {
-		b.least.add(rs.rtt, now)
+		b.least.add(rs.rtt+back, now)
 		// Longer at once, by more than any queue grows of what is sent into
 		// it: the path is, by its route or by what others have waiting. (A
 		// single packet's delay is undone by the next.)
@@ -388,7 +402,7 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 		// sender's in the queue. Held there for that round trip: those that
 		// share a line come down together, and see it empty.
 		if b.probeRTTFrom == 0 {
-			if inflight <= b.cwnd() {
+			if inflight <= b.out() {
 				b.probeRTTFrom, b.nextRoundAt = b.round+1, delivered
 			}
 		} else if b.round >= b.probeRTTFrom {
@@ -989,8 +1003,18 @@ func (b *Rate) bdpGain(g float64) int {
 	return int(g * bw * b.minRTT.Seconds())
 }
 
-// cwnd is how many bytes may be in flight.
-func (b *Rate) cwnd() int {
+// cwnd is how many bytes may be in flight: on the way out, and arrived with word of it still
+// to come.
+func (b *Rate) cwnd() int { return b.out() + b.unheard() }
+
+// unheard is how much has arrived by the time that word of it, at its quickest, would be
+// here, and waits on the way back behind what else goes there. (Counted as on the way out, a
+// download beside an upload on a line of 1000 and 50 Mbit/s had its window full of it, took
+// that for a queue of its own, and stopped every third of a second to let it out: 700 Mbit/s.)
+func (b *Rate) unheard() int { return int(b.bw.get() * b.back.Seconds() * b.lossFactor()) }
+
+// out is how many bytes may be on the way out.
+func (b *Rate) out() int {
 	if b.mode == bbrProbeRTT {
 		// The share asked with (ask): half the path's worth, as BBRv2 has it,
 		// is enough to drain the queue so the minimum shows, without the

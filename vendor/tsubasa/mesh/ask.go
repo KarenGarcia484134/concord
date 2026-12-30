@@ -11,7 +11,7 @@ import (
 )
 
 // Ask is what a person has done to the network, by the panel or the command line of one of its
-// machines, or of one that may see to that (Manage).
+// machines, and not by way of another.
 type Ask struct {
 	Do     string   // invite: make an invitation; share: one for a guest; change: a machine; out: put one out; with: who would go with it then
 	Who    string   // the machine to change or put out: its ID, or its name

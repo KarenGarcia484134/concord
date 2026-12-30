@@ -5,9 +5,11 @@ package relay
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
 )
 
@@ -24,6 +26,9 @@ import (
 // every one further on are doing; the client at the origin assembles the
 // per-hop picture, and asks for as long as somebody looks at it.
 type Middle struct {
+	// Plain, if set, is called for the first client whose session ends here, and is not carried on.
+	Plain func()
+
 	srv       *Server
 	next      []*net.UDPAddr
 	upCfg     Config
@@ -56,6 +61,12 @@ func NewMiddleTo(conn packetWire, next []*net.UDPAddr, downCfg, upCfg Config) *M
 	m.upCfg.bare, downCfg.bare = true, true // what is sent bare is passed on bare (carry.go)
 	m.srv = NewServer(conn, nil, downCfg)
 	m.srv.newUpstream = func(ctx context.Context, sid uint32) (upConn, error) { return m.newHop(ctx, sid), nil }
+	var once sync.Once
+	m.srv.comes = func(sess *crypto.Session) {
+		if m.Plain != nil && !sess.Has(crypto.CapCarry) {
+			once.Do(m.Plain)
+		}
+	}
 	return m
 }
 
@@ -128,10 +139,14 @@ func (h *hop) ReadApp() ([]byte, error) { return asDatagram(h.nextBack()) }
 
 func (h *hop) nextBack() (classed, error) { return takeClassed(h.back, nil, h.ctx.Done()) }
 
+func (h *hop) backs() chan classed { return h.back }
+
 // ReadPacket is ReadApp's other side: what the client sends to the next hop.
 func (h *hop) ReadPacket() ([]byte, error) { return asDatagram(h.nextOut()) }
 
 func (h *hop) nextOut() (classed, error) { return takeClassed(h.up, nil, h.ctx.Done()) }
+
+func (h *hop) outs() chan classed { return h.up }
 
 // WritePacket takes what the client decoded from the next hop.
 func (h *hop) WritePacket(pkt []byte) error {

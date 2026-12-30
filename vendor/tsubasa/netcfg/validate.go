@@ -13,7 +13,8 @@ import (
 
 const maxMTU = 65535
 
-func validateMTU(mtu int) error {
+// ValidateMTU is what SetupTun asks of an MTU.
+func ValidateMTU(mtu int) error {
 	if mtu <= 0 || mtu > maxMTU {
 		return fmt.Errorf("netcfg: mtu %d out of range 1..%d", mtu, maxMTU)
 	}

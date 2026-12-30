@@ -4,6 +4,13 @@
 
 package ferry
 
-import "net"
+import (
+	"net"
+	"syscall"
+)
 
-func forceRoom(*net.UDPConn) bool { return false }
+func forceRoom(syscall.Conn, int) bool { return false }
+
+func hold(*net.TCPConn, int) {} // nor is it counted to the program there
+
+func holds(*net.TCPConn) int64 { return 0 }

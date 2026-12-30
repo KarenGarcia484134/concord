@@ -11,7 +11,7 @@ import (
 )
 
 // SystemResolvers: the link's own under systemd-resolved, or the resolvers
-// resolved was given, or resolv.conf's.
+// resolved was given, or those OpenWrt was, or resolv.conf's.
 func SystemResolvers(_ int, ifName string) []netip.Addr {
 	if validateInterfaceName(ifName) == nil {
 		if out, err := exec.Command("resolvectl", "dns", ifName).Output(); err == nil {
@@ -20,7 +20,7 @@ func SystemResolvers(_ int, ifName string) []netip.Addr {
 			}
 		}
 	}
-	for _, path := range []string{"/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"} {
+	for _, path := range []string{"/run/systemd/resolve/resolv.conf", "/tmp/resolv.conf.d/resolv.conf.auto", "/etc/resolv.conf"} {
 		if b, err := os.ReadFile(path); err == nil {
 			if a := usableResolvers(resolvNameservers(string(b))); len(a) > 0 {
 				return a

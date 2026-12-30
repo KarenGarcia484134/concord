@@ -170,18 +170,18 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
   (`-max-rate 100M`), it never sends above it. A server on Linux is upgraded under
   what is open: `tsubasa-tun -update`, a reload, and it goes on in the new program
   after a fraction of a second.
-- **Relays through other hosts.** `tsubasa-middle` passes a session on to the
-  next hop. Each hop repairs its own loss, and the client sees how every hop
-  is doing. A VPN client can keep its session with the server through the
-  relays (`-via`): they then carry bytes they cannot read, the server knows
-  the client by its own password, and streams go end to end.
+- **Goes by way of other hosts.** A server of your network takes clients who are for another
+  of its servers (`to = "rome"` in `-peers`) and hands on what it cannot read: that one
+  knows each by a password of its own, and streams go end to end. For a
+  single application's UDP `tsubasa-middle` passes a session on to the next hop. Each hop repairs its own
+  loss, and the client sees how every hop is doing.
 - **Encrypts everything.** X25519 with the password mixed in through Argon2id,
   AES-256-GCM, and then ML-KEM-768, a key exchange designed to resist quantum
   computers. All of it from the Go standard library and golang.org/x/crypto,
-  but for AES-256-GCM on processors with wide AES instructions, where it is
+  but for AES-256-GCM on x86 processors, where it is
   this project's own, checked byte for byte against the standard library's.
 - **Can leave no fixed bytes** in any packet (`-obfs`), or **open as Chrome
-  does** (`-look quic`): over UDP as an HTTP/3 connection to a site you name,
+  does** (`-look quic`): over UDP as an HTTP/3 connection to a site, its choice or yours,
   its first flight Chrome 158's QUIC Initial as captured, and under TCP
   headers with Chrome's TLS ClientHello. To a prober, the server is that
   site, by UDP and by TCP. All of it is set at the client: the server answers
@@ -265,9 +265,10 @@ lost ([more](docs/setups.md#when-it-is-slow)).
 
 **What it looks like on the wire** is set at the client. `-obfs` needs nothing
 chosen. To open as a browser's HTTP/3 connection to a site instead, give
-`-look quic -look-name NAME` in its place, and have the server listen on port
-443 (`-listen :443`), where such connections go.
-[The explanation](docs/how-it-works.md#the-quic-look) says which sites will do.
+`-look quic` in its place, and have the server listen on port
+443 (`-listen :443`), where such connections go. The client chooses the site, and
+another where a network cuts one off; `-look-name NAME` is for one of your own
+([which will do](docs/how-it-works.md#the-quic-look)).
 
 ## Which server to take
 
@@ -303,7 +304,7 @@ virtual machine has only what its host passes on: `lscpu` lists `avx512bw`,
 | `tsubasa-tun` | both ends | a VPN: carries all IP traffic through a TUN adapter | as the server, with `-streams`; as a client, no |
 | `tsubasa-client` | your machine | takes an application's UDP and carries it to the server | no |
 | `tsubasa-server` | the far machine | ends sessions and forwards their UDP to a service | no |
-| `tsubasa-middle` | hosts in between | relays a session on to the next hop | passes them on, for a client that names it with `via=` |
+| `tsubasa-middle` | hosts in between that are of no network | relays a session on to the next hop | passes them on, for a client that names it with `via=` |
 
 `deploy/` holds systemd units, example configurations and the script that
 builds release archives.

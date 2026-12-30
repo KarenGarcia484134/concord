@@ -28,6 +28,7 @@ package frame
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"slices"
 )
 
@@ -73,6 +74,10 @@ const (
 	// rate u32, kbit/s | winLo u16 | winHi u16), HopLen each: the relay's
 	// own hop onward as hop 0, and those beyond it counted from there.
 	FieldHops byte = 0x04
+	// FieldBrief is a FieldReport where both ends have crypto.CapBrief, of each number the last bytes:
+	// path u8 | ctr u24 | packets u24 | bytes u32 | recvAt u24 | hold u24, and which have come as there. The
+	// rest the reader knows: of the first by what it has sent, and of the others by the report before.
+	FieldBrief byte = 0x05
 
 	// FieldFEC: redundancy u16 | lossQ16 u16 | flags u8 (FecCfg*): how the
 	// peer is to repair what it sends this end.
@@ -105,19 +110,24 @@ const (
 	// packets of path 0 come from. The end's that answered.
 	FieldFrom byte = 0x19
 
+	// FieldCredit: n × (path u8 | packets u16), the paths each flow of which carries so many datagrams, both ways
+	// together, and then none. A client's, to a peer that has crypto.CapCredit.
+	FieldCredit byte = 0x1a
+
 	// The declarations are FieldDeclLo to FieldDeclHi.
-	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldFrom
+	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldCredit
 )
 
 // HopLen is one hop's length in a FieldHops.
 const HopLen = 13
 
 // AckLen is a report's length as a field's value: path, ctr, packets,
-// bytes, recvAt (u64 each but the first), hold (u32); and CameLen how much longer one is that
+// bytes, recvAt (u64 each but the first), hold (u32), or BriefLen as a FieldBrief's; and CameLen how much longer one is that
 // says which packets have come.
 const (
-	AckLen  = 37
-	CameLen = 16
+	AckLen   = 37
+	BriefLen = 17
+	CameLen  = 16
 )
 
 // AppendAck writes a as a FieldReport's value.
@@ -128,10 +138,53 @@ func AppendAck(b []byte, a Ack) []byte {
 	b = binary.BigEndian.AppendUint64(b, a.Bytes)
 	b = binary.BigEndian.AppendUint64(b, a.RecvAt)
 	b = binary.BigEndian.AppendUint32(b, a.Hold)
-	if a.Came != [2]uint64{} {
-		b = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(b, a.Came[0]), a.Came[1])
+	return appendCame(b, a.Came)
+}
+
+func appendCame(b []byte, came [2]uint64) []byte {
+	if came == [2]uint64{} {
+		return b
 	}
-	return b
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(b, came[0]), came[1])
+}
+
+// came is what lies behind the first n bytes of a report's value.
+func came(v []byte, n int) (c [2]uint64) {
+	if len(v) >= n+CameLen {
+		c = [2]uint64{binary.BigEndian.Uint64(v[n:]), binary.BigEndian.Uint64(v[n+8:])}
+	}
+	return c
+}
+
+// AppendBrief writes a as a FieldBrief's value.
+func AppendBrief(b []byte, a Ack) []byte {
+	b = binary.BigEndian.AppendUint32(b, uint32(a.Path)<<24|uint32(a.Ctr)&briefMask)
+	b = binary.BigEndian.AppendUint32(b, uint32(a.Packets)<<8|uint32(a.Bytes>>24)&0xff)
+	b = append(b, byte(a.Bytes>>16), byte(a.Bytes>>8), byte(a.Bytes))
+	b = append(b, byte(a.RecvAt>>16), byte(a.RecvAt>>8), byte(a.RecvAt))
+	hold := min(a.Hold, briefMask)
+	return appendCame(append(b, byte(hold>>16), byte(hold>>8), byte(hold)), a.Came)
+}
+
+const briefMask = 1<<24 - 1
+
+// ParseBrief reads a FieldBrief's value: of ctr, packets, bytes and recvAt what there is of them (Near).
+func ParseBrief(v []byte) (a Ack, ok bool) {
+	if len(v) < BriefLen {
+		return a, false
+	}
+	u24 := func(i int) uint32 { return uint32(v[i])<<16 | uint32(v[i+1])<<8 | uint32(v[i+2]) }
+	a = Ack{Path: v[0], Ctr: uint64(u24(1)), Packets: uint64(u24(4)), Bytes: uint64(binary.BigEndian.Uint32(v[7:])), RecvAt: uint64(u24(11)), Hold: u24(14), Came: came(v, BriefLen)}
+	if a.Hold == briefMask {
+		a.Hold = math.MaxUint32 // for longer than it can say
+	}
+	return a, true
+}
+
+// Near is the number nearest to by whose last bits are those of low.
+func Near(by, low uint64, bits int) uint64 {
+	half := uint64(1) << (bits - 1)
+	return by - half + (low-by+half)&(2*half-1)
 }
 
 // ParseAck reads a FieldReport's value.
@@ -139,12 +192,8 @@ func ParseAck(v []byte) (Ack, bool) {
 	if len(v) < AckLen {
 		return Ack{}, false
 	}
-	var came [2]uint64
-	if len(v) >= AckLen+CameLen {
-		came = [2]uint64{binary.BigEndian.Uint64(v[AckLen:]), binary.BigEndian.Uint64(v[AckLen+8:])}
-	}
 	return Ack{
-		Came:    came,
+		Came:    came(v, AckLen),
 		Path:    v[0],
 		Ctr:     binary.BigEndian.Uint64(v[1:9]),
 		Packets: binary.BigEndian.Uint64(v[9:17]),
@@ -271,9 +320,16 @@ const (
 // What a VIA frame's how says: the datagram is for the end that made its session,
 // not the one that answered; and Node is where it comes from, not where it is to
 // go: it has been passed on, and is not again.
+//
+// And that one end is no node: a client that came to the node between, and is for the
+// server of the other. The frame is a head flit still, and Node in it what the one between
+// knows the client by. Of its datagrams it is said, too, which are to be repaired on each way that they go: all but those of
+// stream connections, which see to their own.
 const (
 	ViaToMaker  uint8 = 1 << 0
 	ViaPassedOn uint8 = 1 << 1
+	ViaOutsider uint8 = 1 << 2
+	ViaKept     uint8 = 1 << 3
 )
 
 // Header sizes, mirrored as DataHdr / FragHdr in a sizing.Params.

@@ -45,6 +45,8 @@ const (
 	most   = 100 - copies           // questions that finding those nodes may take
 	within = 8 * time.Second        // after which there are no more
 	keeps  = 100                    // nodes that are remembered
+	few    = 4                      // of the copies are asked by Again
+	mute   = 3                      // times that one has not answered by when it is asked no more
 )
 
 var (
@@ -62,6 +64,13 @@ type Node struct {
 	out   map[question]asked
 	known []host           // those that answered, the last to do so first
 	seen  []netip.AddrPort // and the address that each of them saw this one have
+	near  map[id][]keeper  // those that Get found nearest to a key, in the order in which a round-robin arbiter has them asked again
+}
+
+// keeper is a node near to a key.
+type keeper struct {
+	at     netip.AddrPort
+	silent int // so many times in a row
 }
 
 // host is a node of the table's.
@@ -99,7 +108,7 @@ type answer struct {
 // Take. known are the nodes to begin with: what Known said last, then Entries.
 // Only IPv4 addresses count: the table in IPv6 is another one, and a small one.
 func New(send func(to netip.AddrPort, b []byte), known []netip.AddrPort) *Node {
-	n := &Node{send: send, out: make(map[question]asked)}
+	n := &Node{send: send, out: make(map[question]asked), near: make(map[id][]keeper)}
 	rand.Read(n.id[:])
 	for _, a := range known {
 		if a = plain(a); public(a) {
@@ -119,19 +128,11 @@ func (n *Node) Known() (all []netip.AddrPort) {
 	return all
 }
 
-// Seen is where the nodes that answered last saw the packets come from, as most
-// of them have it, and whether they agree. Where they do not, the router gives
-// every destination a port of its own, and nobody else can know which is his.
-func (n *Node) Seen() (at netip.AddrPort, same bool) {
+// Seen is where the nodes that answered saw the packets come from, the last to answer first.
+func (n *Node) Seen() []netip.AddrPort {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	votes := make(map[netip.AddrPort]int)
-	for _, a := range n.seen {
-		if votes[a]++; votes[a] > votes[at] {
-			at = a
-		}
-	}
-	return at, votes[at] > 2 && 2*votes[at] > len(n.seen)
+	return slices.Clone(n.seen)
 }
 
 // Take reports whether b, which came from from, is of the table: it answers a
@@ -173,7 +174,7 @@ func (n *Node) Take(from netip.AddrPort, b []byte) bool {
 
 // ask sends a question: verb, and what else is in it, in the order that the
 // table wants (by name, after the id). Its answer goes to a channel that has
-// room for all of them.
+// room for all of them: Take is under no backpressure.
 func (n *Node) ask(to netip.AddrPort, answer chan<- answer, verb string, rest []byte) {
 	q := question{to: to}
 	rand.Read(q.n[:])
@@ -186,10 +187,72 @@ func (n *Node) ask(to netip.AddrPort, answer chan<- answer, verb string, rest []
 // Get fetches what was put last under key, and its seq.
 func (n *Node) Get(ctx context.Context, key ed25519.PublicKey) (v []byte, seq int64, err error) {
 	at, err := n.look(ctx, key)
-	if err == nil && at.v == nil {
+	if err != nil {
+		return at.v, at.seq, err
+	}
+	var near []keeper
+	for _, s := range at.near {
+		near = append(near, keeper{at: s.at})
+	}
+	n.mu.Lock()
+	if len(n.near) > keeps {
+		clear(n.near)
+	}
+	n.near[sha1.Sum(key)] = near
+	n.mu.Unlock()
+	if at.v == nil {
 		err = ErrNone
 	}
 	return at.v, at.seq, err
+}
+
+// Again fetches what is under key as Get does, and asks none but those that Get found nearest to it, a few at a time,
+// by turns: for a twentieth of the packets one hears so of what is put there meanwhile. ErrAlone: none of
+// them answered, or none is left, and it is for Get to find others.
+func (n *Node) Again(ctx context.Context, key ed25519.PublicKey) (v []byte, seq int64, err error) {
+	target := id(sha1.Sum(key))
+	n.mu.Lock()
+	near := n.near[target]
+	ask := near[:min(few, len(near))]
+	n.near[target] = slices.Clone(near[len(ask):])
+	n.mu.Unlock()
+	answers, told := make(chan answer, few), map[netip.AddrPort]bool{}
+	for _, k := range ask {
+		n.ask(k.at, answers, "get", fmt.Appendf(nil, "6:target20:%s", target[:]))
+	}
+	over := time.After(late)
+	for range ask {
+		select {
+		case a := <-answers:
+			told[a.from] = true
+			if w, at, ok := item(a.says, key); ok && (v == nil || at > seq) {
+				v, seq = w, at
+			}
+			continue
+		case <-over:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		break
+	}
+	n.mu.Lock()
+	for _, k := range ask {
+		if k.silent++; told[k.at] {
+			k.silent = 0
+		}
+		if k.silent < mute {
+			n.near[target] = append(n.near[target], k)
+		}
+	}
+	n.mu.Unlock()
+	switch {
+	case err != nil || v != nil:
+	case len(told) == 0:
+		err = ErrAlone
+	default:
+		err = ErrNone
+	}
+	return v, seq, err
 }
 
 // Put puts under key what say says, in place of what has a lower seq, for two hours. kept is

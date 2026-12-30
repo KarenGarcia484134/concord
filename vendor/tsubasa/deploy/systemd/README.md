@@ -61,7 +61,7 @@ its own repository.)
    `-metrics 127.0.0.1:9300`, and `yamabiko` reads `metrics = "..."` from its
    TOML. It serves a human JSON snapshot at `/`, Prometheus text at `/metrics`,
    and `/healthz` for liveness. (Metrics are client-side — RTT, bottleneck bw,
-   loss/residual, window, per-hop chain. What a `tsubasa-tun` server carries for
+   the line's loss before repair, window, per-hop chain. What a `tsubasa-tun` server carries for
    each client it says on `-control`: `GET /v1/users`, `GET /v1/flows`.)
 
 ## Notes

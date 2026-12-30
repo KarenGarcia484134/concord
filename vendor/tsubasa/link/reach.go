@@ -19,6 +19,9 @@ import (
 // (crypto.CapProbed). Until then nothing goes there that is longer than half, and from then on nothing longer than the longest
 // that came. It is asked again between that one and the next, until the two are as good as one, and once more for all that is
 // longer, since one may have been lost that was not too long; and after a while, for the way may be another.
+//
+// A queue that is full, of the line or of a socket whose program is not let run, takes a short one where a long one has no room,
+// and so looks the same. But then much is lost of what goes besides, too: the answer is a guess, and the path is asked again soon.
 
 // reach is what is known of that on one path. It is under Link.pmu.
 type reach struct {
@@ -30,6 +33,8 @@ type reach struct {
 	tried       []tried       // the last that went,
 	asked       uint64        // the number of the last of them,
 	waits       bool          // and what came of them is yet to be told
+	again       bool          // that was not told, and they went once more
+	guesses     int           // so many answers in a row were no more than one
 	answered    time.Time     // when it was last known how long one may be,
 	rest        time.Duration // and how long that is taken for granted
 }
@@ -47,9 +52,12 @@ const (
 	reachRest  = time.Second
 	reachAgain = 30 * time.Second // at first, and twice as long each time
 	reachMost  = 10 * time.Minute
-	reachLeast = 508            // in a packet of 576: as long as that all come
-	reachSure  = 1220           // in one of 1280, which every link of IPv6 takes: for a peer that does not say what has come
-	reachRun   = math.MaxUint32 // of these PROBEs. (Of run 0 they have a client look for a window: calib.)
+	reachDoubt = 1. / 8                 // where more is lost of what goes besides, an answer is a guess: it is asked again
+	reachSoon  = 250 * time.Millisecond // after the first, and twice as long after each,
+	reachGuess = 7                      // of so many in a row
+	reachLeast = 508                    // in a packet of 576: as long as that all come
+	reachSure  = 1220                   // in one of 1280, which every link of IPv6 takes: for a peer that does not say what has come
+	reachRun   = math.MaxUint32         // of these PROBEs. (Of run 0 they have a client look for a window: calib.)
 )
 
 // Fits says how long a datagram may be that goes from here, by what the system knows of the way. The
@@ -59,6 +67,18 @@ func (l *Link) Fits(n int) {
 	defer l.pmu.Unlock()
 	l.known = n - l.viaRoom
 	l.sizeLocked()
+}
+
+const longCame, longWent = 1, 2 // BothWays
+
+// BothWays says whether datagrams as long as a handshake's thirds have come on the session, and have got to
+// the peer. The alarm goes off when that comes to be so.
+func (l *Link) BothWays() bool { return l.longs.Load() == longCame|longWent }
+
+func (l *Link) long(way uint32, now time.Time) {
+	if l.longs.Load()&way == 0 && l.longs.Or(way) == way^3 {
+		l.By(now)
+	}
 }
 
 // Reached is how long a datagram may be, where that was found out since this was last called, by what arrives; 0 where it was
@@ -84,8 +104,22 @@ func (l *Link) InheritReach(old *Link) {
 	l.sizeLocked()
 }
 
-// longestLocked is how long a datagram would be if all arrived that the system knows nothing against.
+// longestLocked is how long a datagram would be if all arrived that the system knows nothing against, and
+// fullLocked the same but for Short.
 func (l *Link) longestLocked() int {
+	if n := l.fullLocked(); !l.never || n < l.grows {
+		return n
+	}
+	return l.grows
+}
+
+func (l *Link) longest() int {
+	l.pmu.RLock()
+	defer l.pmu.RUnlock()
+	return l.longestLocked()
+}
+
+func (l *Link) fullLocked() int {
 	if l.known > 0 {
 		return min(l.given, l.known)
 	}
@@ -101,40 +135,79 @@ func (l *Link) reachAnew(path uint8) {
 	l.sizeLocked()
 }
 
-// mostLocked is how long a datagram may be to arrive, by the paths that traffic goes by.
-func (l *Link) mostLocked() int {
-	most := l.longestLocked()
+// mostLocked is how long a datagram may be to arrive, by the paths that traffic goes by, and how long
+// it is to be at the most just now (GrowsFrom).
+func (l *Link) mostLocked() (most, now int) {
+	most, now = l.fullLocked(), l.longestLocked()
 	l.sizedFor = l.ps.active.Load()
 	for i, p := range l.paths {
-		n := p.reach.most
-		if n > 0 && isActive(*l.sizedFor, uint8(i)) {
+		n, active := p.reach.most, isActive(*l.sizedFor, uint8(i))
+		if n > 0 && active {
 			most = min(most, n)
+		}
+		if active && p.young.Load() > 0 {
+			now = min(now, l.grows)
 		}
 		p.est.Longest(max(n-l.obfsOverhead, 0)) // the account is of what is sealed, and the obfuscation comes to that
 	}
-	return most
+	l.arrives = most
+	return most, min(most, now)
+}
+
+// Under a look datagrams are now and then to be shorter than those that arrive. A browser's are never
+// longer than its first. A server that finds out by what arrives how long they may be begins each
+// connection with a hundred that are as short, or so, before it tries longer ones.
+const (
+	growsAfter = 90   // so many, and up to as many again
+	growsLong  = 1000 // or longer, to be counted
+)
+
+// Short has no datagram be longer than n bytes, and GrowsFrom none of the first of each flow. Set before use.
+func (l *Link) Short(n int) {
+	l.grows, l.never = n, true
+	l.resize()
+}
+
+func (l *Link) GrowsFrom(n int) {
+	l.grows = n
+	l.begins(0)
+}
+
+// begins is for a path that has another flow from now on.
+func (l *Link) begins(path uint8) {
+	l.flowBegins(path)
+	if l.grows > 0 && !l.never {
+		l.paths[path].young.Store(int32(growsAfter + mrand.IntN(growsAfter)))
+		l.resize()
+	}
+}
+
+func (l *Link) resize() {
+	l.pmu.Lock()
+	defer l.pmu.Unlock()
+	l.sizeLocked()
 }
 
 // sizeLocked has nothing go that is longer.
 func (l *Link) sizeLocked() {
-	if most := l.mostLocked(); most != l.baseMaxWire {
-		_ = l.setLocked(l.p.Win, most)
+	if most, now := l.mostLocked(); now != l.baseMaxWire {
+		_ = l.setLocked(l.p.Win, most, now)
 	}
 }
 
-func (l *Link) setLocked(win sizing.Window, most int) error {
+func (l *Link) setLocked(win sizing.Window, most, now int) error {
 	p := l.p
-	p.Win, p.MaxWire = win, most
+	p.Win, p.MaxWire = win, now
 	if l.fecOn {
 		p.MaxWire -= l.fecReserve()
 	}
 	if err := p.Validate(); err != nil {
 		return err
 	}
-	l.p, l.baseMaxWire = p, most
+	l.p, l.baseMaxWire = p, now
 	for _, p := range l.paths {
 		if p != nil {
-			p.est.Sizes(most)
+			p.est.Sizes(most) // a young flow is not to begin with less for that
 		}
 	}
 	return nil
@@ -142,7 +215,7 @@ func (l *Link) setLocked(win sizing.Window, most int) error {
 
 // reached takes what a report of a path says of lengths: of the packets up to number n, of which the last 128 came or not.
 func (l *Link) reached(path uint8, n uint64, came [2]uint64, s cc.Sample, now time.Time) {
-	if s.Suspect == 0 && s.Drops == 0 && !l.asking.Load() {
+	if s.Suspect == 0 && s.Drops == 0 && !l.asking.Load() && l.grows == 0 {
 		return
 	}
 	l.pmu.Lock()
@@ -160,7 +233,11 @@ func (l *Link) reached(path uint8, n uint64, came [2]uint64, s cc.Sample, now ti
 		l.sizeLocked()
 		l.By(now)
 	case !asks:
+	case r.waits && n >= r.asked && !r.again && n-r.tried[0].n > 127: // the report that told of them is lost
+		r.waits, r.again, r.next = false, true, now
+		l.By(now)
 	case r.take(n, came) && !r.waits, r.waits && n >= r.asked:
+		r.again = false
 		l.answerLocked(p, now)
 	case r.waits:
 	case (gone || s.Suspect > 0 && s.Suspect <= sent && now.Sub(r.answered) >= r.rest) && (r.next.IsZero() || r.next.After(now)):
@@ -201,6 +278,7 @@ func (l *Link) answerLocked(p *pathState, now time.Time) {
 	}
 	p.est.Passed(most - l.obfsOverhead)
 	r.waits, r.next = false, now
+	loss, _ := p.est.Loss()
 	switch {
 	case most >= longest:
 		*r = reach{asked: r.asked, answered: now, rest: min(max(2*r.rest, reachRest), reachMost)}
@@ -209,7 +287,12 @@ func (l *Link) answerLocked(p *pathState, now time.Time) {
 	case most == 0 && r.under > reachLeast: // or all are too long
 		r.under, r.over, r.whole = max(r.under/2, reachLeast), over, false
 		r.most = r.under
+	case most <= r.under && r.whole && loss > reachDoubt && r.guesses < reachGuess: // that is it, perhaps
+		r.rest = reachSoon << r.guesses
+		r.guesses++
+		r.answered, r.next = now, now.Add(r.rest)
 	case most <= r.under && r.whole: // that is it
+		r.guesses = 0
 		if r.rest < reachAgain {
 			l.reachNews.Store(int32(r.most)) // and not each time that it still is
 			l.By(now)
@@ -271,6 +354,7 @@ func (l *Link) lengths(now time.Time) (out [][]byte) {
 		l.pmu.Lock()
 		r.tried, r.asked, r.waits = went, went[len(went)-1].n, true
 		l.pmu.Unlock()
+		p.fates.pass() // the longer ones may be lost for that alone
 	}
 	l.asking.Store(asking)
 	return out

@@ -8,7 +8,9 @@
 # Environment: PANEL_DIR, the desktop panel as `flutter build windows --release`
 #        leaves it in gui/build/windows/x64/runner/Release: a Windows archive
 #        with yamabiko in it carries the panel beside it, and is not built
-#        without. WINTUN_DIR, the wintun folder of
+#        without. A Linux one is for a server or a router as well: where PANEL_DIR
+#        is the panel as `flutter build linux --release` leaves it, it carries that
+#        and is named NAME-panel (tools/linux/panel.sh). WINTUN_DIR, the wintun folder of
 #        https://www.wintun.net/builds/wintun-0.14.1.zip: a Windows archive
 #        carries its wintun.dll, which the network adapter needs, and is not
 #        built without.
@@ -21,7 +23,7 @@
 # dist/SHA256SUMS-VERSION over the archives.
 # Nothing of the build host or the time goes in: built twice from one checkout
 # the archives are identical, and the binaries depend on the source and the Go
-# toolchain alone -- but for the panel in a Windows archive, which is copied
+# toolchain alone -- but for the panel, which is copied
 # from PANEL_DIR as Flutter built it. (The text files are copied as checked out, so a checkout
 # with other line endings gives other archives around the same binaries.)
 set -euo pipefail
@@ -77,6 +79,13 @@ for target in "${targets[@]}"; do
 	has_yamabiko=0
 	for cmd in "${cmds[@]}"; do [ "$cmd" = yamabiko ] && has_yamabiko=1; done
 	name="tsubasa-${version}-${os}-${arch}"
+	panel=""
+	[ "$os" = windows ] && [ "$has_yamabiko" = 1 ] && panel=yamabiko_gui.exe
+	# (By its library: Git's bash on Windows finds yamabiko_gui where yamabiko_gui.exe is.)
+	if [ "$os" = linux ] && [ "$has_yamabiko" = 1 ] && [ -f "${PANEL_DIR:-}/lib/libapp.so" ]; then
+		panel=yamabiko_gui
+		name="$name-panel"
+	fi
 	out="dist/${name}"
 	ext=""
 	[ "$os" = windows ] && ext=".exe"
@@ -89,11 +98,11 @@ for target in "${targets[@]}"; do
 	bins=()
 	for cmd in "${cmds[@]}"; do bins+=("$out/$cmd$ext"); done
 	third_party_licenses "${bins[@]}" > "$out/THIRD-PARTY-LICENSES.txt"
-	if [ "$os" = windows ] && [ "$has_yamabiko" = 1 ]; then
+	if [ -n "$panel" ]; then
 		# The panel starts the yamabiko beside it; the licences of what it is
 		# built from are in data/flutter_assets/NOTICES.Z, which it carries.
-		if [ -z "${PANEL_DIR:-}" ] || [ ! -f "$PANEL_DIR/yamabiko_gui.exe" ]; then
-			echo "build-release: PANEL_DIR does not hold yamabiko_gui.exe: run flutter build windows --release in gui/ and point PANEL_DIR at its Release folder" >&2
+		if [ -z "${PANEL_DIR:-}" ] || [ ! -f "$PANEL_DIR/$panel" ]; then
+			echo "build-release: PANEL_DIR does not hold $panel: run flutter build windows --release in gui/ and point PANEL_DIR at its Release folder" >&2
 			exit 1
 		fi
 		# Flutter has left an older build's icon font in a Release folder: the
@@ -127,7 +136,7 @@ for target in "${targets[@]}"; do
 		# The commands last, by themselves: where the archive is built on
 		# Windows no file has the executable bit for tar to take.
 		exes=() skip=()
-		for cmd in "${cmds[@]}"; do exes+=("$name/$cmd"); skip+=("--exclude=$name/$cmd"); done
+		for cmd in "${cmds[@]}" $panel; do exes+=("$name/$cmd"); skip+=("--exclude=$name/$cmd"); done
 		pack=(tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime='2026-01-01 00:00:00Z')
 		"${pack[@]}" --mode='u=rwX,go=rX' "${skip[@]}" -cf "dist/${name}.tar" "$name"
 		"${pack[@]}" --mode=0755 -rf "dist/${name}.tar" "${exes[@]}"

@@ -138,7 +138,7 @@ func (w *fullConeSocket) Write(p []byte) (int, error) {
 		return 0, errAddressedDatagram
 	}
 	ap := netip.AddrPortFrom(ip.Unmap(), uint16(dst.Port))
-	if err := w.server.checkTarget("udp", ap.String(), nil); err != nil {
+	if err := w.server.refuseTarget("udp", ap.String(), nil); err != nil {
 		return 0, err
 	}
 	target := &net.UDPAddr{IP: ap.Addr().AsSlice(), Port: dst.Port, Zone: dst.Zone}

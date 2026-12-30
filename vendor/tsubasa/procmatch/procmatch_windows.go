@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"runtime"
-	"sync"
+	"slices"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -30,14 +30,13 @@ var (
 	procGetUDP  = modIphlpapi.NewProc("GetExtendedUdpTable")
 )
 
-type winMatcher struct {
-	mu       sync.Mutex
-	flows    []Flow
-	byKey    map[uint32][]int   // key(proto,port) -> candidate indices into flows
-	exeCache map[uint32]Process // pid -> resolved process (exe lookups are costly)
-	epoch    uint64             // table generation; prevents stale async cache inserts
-	gate     refreshGate        // bounds re-reads on a miss
-}
+type winMatcher struct{}
+
+// A socket at every IPv6 address that takes IPv4 as well is in both of the tables.
+const bothFamilies = false
+
+// The tables have the programs' numbers alone, and whose a number is may have changed by the next.
+var programOf = processOf
 
 // Supported reports whether this system has a way to tell which process a
 // connection belongs to.
@@ -46,118 +45,65 @@ func Supported() bool { return true }
 // SeesOthers is for Linux to say: yamabiko is an administrator's here.
 func SeesOthers() bool { return true }
 
-// New returns a Windows matcher backed by the OS TCP/UDP connection tables.
-func New() Matcher {
-	return &winMatcher{byKey: map[uint32][]int{}, exeCache: map[uint32]Process{}}
-}
+// New returns a Windows matcher backed by the OS TCP/UDP connection tables. They say whose each
+// connection is, so one of some programs alone (only) costs as much, and there is no asking for one connection.
+func New(only ...string) Matcher { return winMatcher{} }
 
-func (m *winMatcher) Refresh() error {
-	tcpBuf, err := getExtendedTable(procGetTCP, tcpTableOwnerPIDAll, afInet)
-	if err != nil {
-		return fmt.Errorf("tcp table: %w", err)
-	}
-	udpBuf, err := getExtendedTable(procGetUDP, udpTableOwnerPID, afInet)
-	if err != nil {
-		return fmt.Errorf("udp table: %w", err)
-	}
-	flows := parseTCPTable(tcpBuf)
-	flows = append(flows, parseUDPTable(udpBuf)...)
-	// The IPv6 tables, which a system with IPv6 taken out does not have.
-	if buf, err := getExtendedTable(procGetTCP, tcpTableOwnerPIDAll, afInet6); err == nil {
-		flows = append(flows, parseTCP6Table(buf)...)
-	}
-	if buf, err := getExtendedTable(procGetUDP, udpTableOwnerPID, afInet6); err == nil {
-		flows = append(flows, parseUDP6Table(buf)...)
-	}
-	byKey := make(map[uint32][]int, len(flows))
-	for i := range flows {
-		k := key(flows[i].Proto, flows[i].LocalPort)
-		byKey[k] = append(byKey[k], i)
-	}
-	m.mu.Lock()
-	m.flows, m.byKey = flows, byKey
-	// Invalidate every process lookup on a fresh connection-table snapshot.
-	// A PID can be recycled between two refreshes without ever disappearing from
-	// the table, so pruning only absent PIDs can misattribute the new process.
-	m.exeCache = make(map[uint32]Process)
-	m.epoch++
-	m.mu.Unlock()
-	return nil
-}
-
-// Lookup matches on (proto, localIP, localPort). On a miss it refreshes once,
-// since the flow may have opened since the last table read -- unless a refresh is
-// not yet due (see refreshGate).
-func (m *winMatcher) Lookup(localIP netip.Addr, localPort uint16, proto Proto) (Process, bool) {
-	if p, ok := m.lookupOnce(localIP, localPort, proto); ok {
-		return p, true
-	}
-	if !m.gate.refresh(m.Refresh) {
-		return Process{}, false
-	}
-	return m.lookupOnce(localIP, localPort, proto)
-}
-
-func (m *winMatcher) missGate() *refreshGate { return &m.gate }
-
-func (m *winMatcher) lookupOnce(localIP netip.Addr, localPort uint16, proto Proto) (Process, bool) {
-	m.mu.Lock()
-	// The socket bound to the address itself, or failing that one bound to
-	// every address of its family: a port is one family's.
-	idx := -1
-	fallback := -1
-	for _, candidate := range m.byKey[key(proto, localPort)] {
-		flow := m.flows[candidate]
-		if flow.LocalIP == localIP {
-			idx = candidate
-			break
+func (winMatcher) Read(...End) (*Table, error) {
+	var flows []Flow
+	for _, t := range tables {
+		buf, err := getExtendedTable(t.proc, t.class, t.family)
+		if err != nil && t.family == afInet { // a system with IPv6 taken out has none of those for it
+			return nil, fmt.Errorf("%v table: %w", t.proto, err)
 		}
-		if flow.LocalIP.IsUnspecified() && flow.LocalIP.Is4() == localIP.Is4() {
-			fallback = candidate
-		}
+		flows = t.rows(flows, buf)
 	}
-	if idx < 0 {
-		idx = fallback
-	}
-	if idx < 0 {
-		m.mu.Unlock()
-		return Process{}, false
-	}
-	pid := m.flows[idx].Process.PID
-	epoch := m.epoch
-	if cached, hit := m.exeCache[pid]; hit {
-		m.mu.Unlock()
-		return cached, true
-	}
-	m.mu.Unlock()
-
-	p := Process{PID: pid}
-	if exe := resolveExe(pid); exe != "" {
-		p.Exe, p.Name = exe, baseName(exe)
-	}
-	m.mu.Lock()
-	if m.epoch == epoch {
-		m.exeCache[pid] = p
-	}
-	m.mu.Unlock()
-	return p, true
+	return NewTable(flows), nil
 }
 
-func (m *winMatcher) All() []Flow {
-	m.mu.Lock()
-	flows := make([]Flow, len(m.flows))
-	copy(flows, m.flows)
-	m.mu.Unlock()
-	known := map[uint32]Process{}
-	for i := range flows {
-		p := &flows[i].Process
-		if _, ok := known[p.PID]; !ok {
-			exe := resolveExe(p.PID)
-			known[p.PID] = Process{PID: p.PID, Exe: exe, Name: baseName(exe)}
+// layout is one of the system's tables, and where a row of it has its fields. Its ends are an address with the port
+// behind it, both as they are sent, and the process's number is the last.
+type layout struct {
+	proc                       *windows.LazyProc
+	class, family              uintptr
+	proto                      Proto
+	size, local, remote, state int
+}
+
+var tables = []layout{
+	{procGetTCP, tcpTableOwnerPIDAll, afInet, TCP, 24, 4, 12, 0},   // MIB_TCPROW_OWNER_PID
+	{procGetUDP, udpTableOwnerPID, afInet, UDP, 12, 0, 0, 0},       // MIB_UDPROW_OWNER_PID
+	{procGetTCP, tcpTableOwnerPIDAll, afInet6, TCP, 56, 0, 24, 48}, // MIB_TCP6ROW_OWNER_PID
+	{procGetUDP, udpTableOwnerPID, afInet6, UDP, 28, 0, 0, 0},      // MIB_UDP6ROW_OWNER_PID
+}
+
+// rows adds those in buf to flows. They are a burst with its length in front, each a beat of t.size bytes; no more are
+// read than are there.
+func (t *layout) rows(flows []Flow, buf []byte) []Flow {
+	if len(buf) < 4 {
+		return flows
+	}
+	n := binary.LittleEndian.Uint32(buf)
+	flows = slices.Grow(flows, (len(buf)-4)/t.size)
+	for r := buf[4:]; n > 0 && len(r) >= t.size; r, n = r[t.size:], n-1 {
+		f := Flow{Proto: t.proto, Process: Process{PID: binary.LittleEndian.Uint32(r[t.size-4:])}}
+		f.LocalIP, f.LocalPort = t.end(r[t.local:])
+		if t.proto == TCP {
+			state := binary.LittleEndian.Uint32(r[t.state:])
+			f.RemoteIP, f.RemotePort = t.end(r[t.remote:])
+			f.Opening, f.Listening = state == tcpSynSent, state == tcpListen
 		}
-		*p = known[p.PID]
+		flows = append(flows, f)
 	}
 	return flows
+}
+
+// end is the one that b begins with. An IPv6 address has the number of an interface behind it, and then the port.
+func (t *layout) end(b []byte) (netip.Addr, uint16) {
+	if t.family == afInet6 {
+		return netip.AddrFrom16([16]byte(b)), binary.BigEndian.Uint16(b[20:])
+	}
+	return netip.AddrFrom4([4]byte(b)), binary.BigEndian.Uint16(b[4:])
 }
 
 // getExtendedTable calls GetExtended{Tcp,Udp}Table with the grow-buffer dance:
@@ -200,95 +146,51 @@ const (
 	tcpSynSent = 3 // MIB_TCP_STATE_SYN_SENT
 )
 
-// MIB_TCPROW_OWNER_PID: state, localAddr, localPort, remoteAddr, remotePort, pid
-// — six DWORDs (24 bytes). Addrs are in_addr (network order = octet order);
-// ports are network byte order in the low word.
-func parseTCPTable(buf []byte) []Flow {
-	if len(buf) < 4 {
-		return nil
+// lifeOf is that of a process, if it may be asked about and runs.
+func lifeOf(pid uint32) (l life, ok bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return l, false
 	}
-	n := binary.LittleEndian.Uint32(buf[:4])
-	const rowSz = 24
-	flows := make([]Flow, 0, (len(buf)-4)/rowSz)
-	for off := 4; n > 0 && off+rowSz <= len(buf); off, n = off+rowSz, n-1 {
-		r := buf[off : off+rowSz]
-		flows = append(flows, Flow{
-			Proto:      TCP,
-			LocalIP:    netip.AddrFrom4([4]byte{r[4], r[5], r[6], r[7]}),
-			LocalPort:  binary.BigEndian.Uint16(r[8:10]),
-			RemoteIP:   netip.AddrFrom4([4]byte{r[12], r[13], r[14], r[15]}),
-			RemotePort: binary.BigEndian.Uint16(r[16:18]),
-			Opening:    binary.LittleEndian.Uint32(r[0:4]) == tcpSynSent,
-			Listening:  binary.LittleEndian.Uint32(r[0:4]) == tcpListen,
-			Process:    Process{PID: binary.LittleEndian.Uint32(r[20:24])},
-		})
+	defer windows.CloseHandle(h)
+	var began, ended, kernel, user windows.Filetime
+	var is windows.PROCESS_BASIC_INFORMATION
+	if windows.GetProcessTimes(h, &began, &ended, &kernel, &user) != nil ||
+		windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&is), uint32(unsafe.Sizeof(is)), nil) != nil {
+		return l, false
 	}
-	return flows
+	return life{began.Nanoseconds(), uint32(is.InheritedFromUniqueProcessId)}, true
 }
 
-// MIB_UDPROW_OWNER_PID: localAddr, localPort, pid — three DWORDs (12 bytes).
-func parseUDPTable(buf []byte) []Flow {
-	if len(buf) < 4 {
-		return nil
+// processOf is what it says of a process that may be asked about.
+func processOf(pid uint32) Process {
+	p := Process{PID: pid, Exe: resolveExe(pid)}
+	p.Name = baseName(p.Exe)
+	if _, is := interprets(p.Name); is {
+		p.Script = scriptIn(p.Name, startedWith(pid))
 	}
-	n := binary.LittleEndian.Uint32(buf[:4])
-	const rowSz = 12
-	flows := make([]Flow, 0, (len(buf)-4)/rowSz)
-	for off := 4; n > 0 && off+rowSz <= len(buf); off, n = off+rowSz, n-1 {
-		r := buf[off : off+rowSz]
-		flows = append(flows, Flow{
-			Proto:     UDP,
-			LocalIP:   netip.AddrFrom4([4]byte{r[0], r[1], r[2], r[3]}),
-			LocalPort: binary.BigEndian.Uint16(r[4:6]),
-			Process:   Process{PID: binary.LittleEndian.Uint32(r[8:12])},
-		})
-	}
-	return flows
+	return p
 }
 
-// MIB_TCP6ROW_OWNER_PID: localAddr[16], localScope, localPort, remoteAddr[16],
-// remoteScope, remotePort, state, pid (56 bytes).
-func parseTCP6Table(buf []byte) []Flow {
-	if len(buf) < 4 {
+// startedWith is a process's arguments.
+func startedWith(pid uint32) []string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
 		return nil
 	}
-	n := binary.LittleEndian.Uint32(buf[:4])
-	const rowSz = 56
-	flows := make([]Flow, 0, (len(buf)-4)/rowSz)
-	for off := 4; n > 0 && off+rowSz <= len(buf); off, n = off+rowSz, n-1 {
-		r := buf[off : off+rowSz]
-		flows = append(flows, Flow{
-			Proto:      TCP,
-			LocalIP:    netip.AddrFrom16([16]byte(r[0:16])),
-			LocalPort:  binary.BigEndian.Uint16(r[20:22]),
-			RemoteIP:   netip.AddrFrom16([16]byte(r[24:40])),
-			RemotePort: binary.BigEndian.Uint16(r[44:46]),
-			Opening:    binary.LittleEndian.Uint32(r[48:52]) == tcpSynSent,
-			Listening:  binary.LittleEndian.Uint32(r[48:52]) == tcpListen,
-			Process:    Process{PID: binary.LittleEndian.Uint32(r[52:56])},
-		})
-	}
-	return flows
-}
-
-// MIB_UDP6ROW_OWNER_PID: localAddr[16], localScope, localPort, pid (28 bytes).
-func parseUDP6Table(buf []byte) []Flow {
-	if len(buf) < 4 {
+	defer windows.CloseHandle(h)
+	var size uint32
+	_ = windows.NtQueryInformationProcess(h, windows.ProcessCommandLineInformation, nil, 0, &size)
+	if size < uint32(unsafe.Sizeof(windows.NTUnicodeString{})) || size > 1<<17 {
 		return nil
 	}
-	n := binary.LittleEndian.Uint32(buf[:4])
-	const rowSz = 28
-	flows := make([]Flow, 0, (len(buf)-4)/rowSz)
-	for off := 4; n > 0 && off+rowSz <= len(buf); off, n = off+rowSz, n-1 {
-		r := buf[off : off+rowSz]
-		flows = append(flows, Flow{
-			Proto:     UDP,
-			LocalIP:   netip.AddrFrom16([16]byte(r[0:16])),
-			LocalPort: binary.BigEndian.Uint16(r[20:22]),
-			Process:   Process{PID: binary.LittleEndian.Uint32(r[24:28])},
-		})
+	b := make([]uint64, size/8+1) // aligned as what is in it
+	if windows.NtQueryInformationProcess(h, windows.ProcessCommandLineInformation, unsafe.Pointer(&b[0]), size, &size) != nil {
+		return nil
 	}
-	return flows
+	args, _ := windows.DecomposeCommandLine((*windows.NTUnicodeString)(unsafe.Pointer(&b[0])).String())
+	runtime.KeepAlive(b)
+	return args
 }
 
 // resolveExe returns the full image path for a pid, or "" if it cannot be

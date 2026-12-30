@@ -11,7 +11,18 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
+	"github.com/AFK-in-RL/tsubasa/sizing"
 )
+
+func probeCfg() Config {
+	return Config{
+		PSK:     crypto.DerivePSK("probe test pre-shared key, long enough"),
+		Win:     sizing.Window{Lo: 312, Hi: 532},
+		MaxWire: 1452,
+		Policy:  sizing.Auto,
+		Idle:    30 * time.Second,
+	}
+}
 
 // Concord: confirming either retried handshake retires only its unconfirmed sibling.
 func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
@@ -36,7 +47,7 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000}
 			adopt := func() (*serverSession, *link.Link) {
 				t.Helper()
-				init, err := cfg.newInitiator()
+				init, err := cfg.newInitiator(false)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -86,7 +97,7 @@ func TestHandshakeRetryClosesUnconfirmedSession(t *testing.T) {
 			if tc.winnerFirst {
 				winner, winnerLink, loser = first, firstLink, second
 			}
-			server.handle(ctx, winnerLink.Keepalive(), addr, winner, wire)
+			server.handle(ctx, winnerLink.Keepalive(), addr, winner, wire, false)
 			if winner.adoption.Load() != adoptionConfirmed {
 				t.Fatal("winner was not confirmed by its first packet")
 			}

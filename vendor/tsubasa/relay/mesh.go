@@ -57,10 +57,11 @@ type Mesh struct {
 	// where to (find.go).
 	Find *Finder
 
-	cfg   Config // what the sessions it makes are made with
-	keep  func(*mesh.Map) error
-	news  news.News // something is due, or may be
-	flaws eventLog
+	cfg    Config                 // what it is run with
+	speaks atomic.Pointer[Config] // and what of that is of the sessions it makes (sessionConfig)
+	keep   func(*mesh.Map) error
+	news   news.News // something is due, or may be
+	flaws  eventLog
 
 	// The server that runs it, and until when; both before there is a session.
 	server *Server
@@ -80,9 +81,11 @@ type Mesh struct {
 
 	table atomic.Pointer[table] // what it is looked in (Find)
 
-	wmu   sync.Mutex
-	wires map[wayTo][]*wayConn                           // by way of another: of the sessions this node makes
-	doors atomic.Pointer[map[netip.AddrPort][]*doorConn] // and from its door, by where they go
+	wmu        sync.Mutex
+	wires      map[wayTo][]*wayConn // by way of another: of the sessions this node makes
+	onward     map[uint32]*onward   // and of clients who came here and go on to another (onward.go), by the last number given
+	lastOnward uint32
+	doors      atomic.Pointer[map[netip.AddrPort][]*doorConn] // and from its door, by where they go
 
 	mu      sync.Mutex
 	m       *mesh.Map
@@ -93,16 +96,18 @@ type Mesh struct {
 	over    map[mesh.ID]uint32    // the other's half of a name that it has done with
 	leaving bool                  // no talk begins any more
 	beside  map[talkKey]*talk
-	whole   map[mesh.ID]chan []byte // packets of no connection for a node (adapter.go)
+	whole   map[mesh.ID]*wholes // packets of no connection for a node (adapter.go)
 	dials   map[mesh.ID]*dialing
 	moved   time.Time                  // when its door was last opened where it goes out from now (places)
 	out     bool                       // this node was put out
 	keys    []Peer                     // the nodes' keys, as the server last had them
 	at      []mesh.Place               // where this machine is reached, beside what its certificate says
 	missed  map[mesh.ID]*missed        // those it looks for (find.go)
+	alone   bool                       // nobody in the table answers
+	lost    map[mesh.ID]Lost           // why they are not had, as it was last said
 	good    int                        // the invitations that were good at the last plan
 	seen    map[mesh.ID]netip.AddrPort // where the others see its door, at IPv4
-	seenAt  netip.AddrPort             // and where the table does
+	seenAt  mesh.Place                 // and where the table does
 	from    map[mesh.ID]netip.Addr     // and from which address there all else of it comes
 	place   []mesh.Place               // what it says of all that
 	sent    uint64                     // datagrams of the map
@@ -129,8 +134,9 @@ const (
 // NewMesh is the node of m, whose map keep writes down. cfg is the server's own;
 // its Users take the nodes' keys, and its Mesh is to be this one.
 func NewMesh(m *mesh.Map, keep func(*mesh.Map) error, cfg Config) *Mesh {
-	x := &Mesh{m: m, keep: keep, cfg: cfg, near: map[mesh.ID]*neighbour{}, dials: map[mesh.ID]*dialing{}, wires: map[wayTo][]*wayConn{},
-		talks: map[mesh.ID]*talk{}, halves: map[mesh.ID]uint32{}, may: map[mesh.ID]mesh.Cert{}, missed: map[mesh.ID]*missed{}, over: map[mesh.ID]uint32{}, beside: map[talkKey]*talk{}, whole: map[mesh.ID]chan []byte{}}
+	x := &Mesh{m: m, keep: keep, cfg: cfg, near: map[mesh.ID]*neighbour{}, dials: map[mesh.ID]*dialing{}, wires: map[wayTo][]*wayConn{}, onward: map[uint32]*onward{},
+		talks: map[mesh.ID]*talk{}, halves: map[mesh.ID]uint32{}, may: map[mesh.ID]mesh.Cert{}, missed: map[mesh.ID]*missed{}, over: map[mesh.ID]uint32{}, beside: map[talkKey]*talk{}, whole: map[mesh.ID]*wholes{}}
+	x.GoBy(cfg)
 	x.direct.Store(&map[mesh.ID]*nodeSession{})
 	x.heardOn.Store(&map[talkKey]*talk{})
 	x.inside.Store(&insideNets{})
@@ -186,10 +192,12 @@ func (n *neighbour) makes() bool {
 type nodeSession struct {
 	mine   bool // made by this node
 	door   bool // from its door
+	psk    []byte
 	link   *link.Link
 	client *Client                                // whose it is, if it is this node's
 	by     func(path uint8) (by mesh.ID, ok bool) // the node a path of it goes by way of
 	send   func([]byte)                           // a sealed datagram
+	run    func([][]byte)                         // a burst by one path, each beat behind wrapRoom bytes, and all of that is run's to write over
 	// Stream packets, sealed and sent in one call; nil: one after another.
 	batch func(path uint8, token uint32, pkts [][]byte, filler []bool) error
 	// And a stream's datagrams.
@@ -420,7 +428,9 @@ func (x *Mesh) have(id mesh.ID, s *nodeSession, now time.Time) {
 			x.plan()
 			return
 		}
-		if x.m.In() { // what is opened before waits: nothing is given to an invitation
+		// What is opened before waits: nothing is given to an invitation, and what is said on a
+		// session that was made as one is of that, also once this machine is in.
+		if x.m.In() && bytes.Equal(s.psk, x.m.Shared(id)) {
 			x.talksOn(id, half, s)
 		}
 	}
@@ -475,6 +485,14 @@ type MeshState struct {
 	In     bool                // it is known by its own key, and not on its way in by a line
 	Inside []netip.Prefix      // what its system is to send to the adapter (Mesh.Nets)
 	Late   bool                // it came by a line that is good no longer
+	Lost   map[mesh.ID]Lost    // why those that it looks for, asked or in, are not had
+}
+
+// called is the name of a node.
+func (x *Mesh) called(id mesh.ID) string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.m.Name(id)
 }
 
 func (x *Mesh) State() MeshState {
@@ -494,7 +512,7 @@ func (x *Mesh) State() MeshState {
 		}
 	}
 	now := time.Now()
-	return MeshState{x.m.Self(), x.m.Digest(), nodes, x.m.Invitations(now), by, x.sent, x.handed.Load(), x.m.In(), x.inside.Load().all, x.m.Late(now)}
+	return MeshState{x.m.Self(), x.m.Digest(), nodes, x.m.Invitations(now), by, x.sent, x.handed.Load(), x.m.In(), x.inside.Load().all, x.m.Late(now), x.losses(now)}
 }
 
 // News is told whenever State may be another.
@@ -536,11 +554,11 @@ func (st MeshState) View() map[string]any {
 			links = append(links, link)
 		}
 		nodes = append(nodes, map[string]any{"id": n.ID.String(), "name": n.Cert.Name, "can": n.Cert.Can.String(), "rank": n.Cert.Rank, "by": names[n.Cert.By],
-			"inside": inside, "behind": behind, "signed_at": signed, "at": at, "runs": n.Said.Runs, "said": n.Said.Version, "links": links, "guest": n.Cert.Guest(), "only": only(n.Cert)})
+			"inside": inside, "behind": behind, "signed_at": signed, "at": at, "runs": n.Said.Runs, "said": n.Said.Version, "links": links, "guest": n.Cert.Guest(), "only": only(n.Cert), "lost": st.Lost[n.ID]})
 	}
 	asked := []map[string]any{}
 	for _, n := range st.Asked {
-		asked = append(asked, map[string]any{"id": n.ID.String(), "can": n.Cert.Can.String(), "until": n.Cert.Until().UTC().Format(time.RFC3339), "guest": n.Cert.Guest(), "only": only(n.Cert)})
+		asked = append(asked, map[string]any{"id": n.ID.String(), "can": n.Cert.Can.String(), "until": n.Cert.Until().UTC().Format(time.RFC3339), "guest": n.Cert.Guest(), "only": only(n.Cert), "lost": st.Lost[n.ID]})
 	}
 	return map[string]any{"self": st.Self.String(), "digest": hex.EncodeToString(st.Digest[:]), "sent": st.Sent, "handed_on_bytes": st.Handed, "nodes": nodes, "invitations": asked}
 }
@@ -707,6 +725,12 @@ func (s *Server) asNode(ss *serverSession) *nodeSession {
 		peer, _ := ss.snapshot()
 		_, _ = s.writeTo(ss, w, peer)
 	})
+	ns.psk = ss.key.psk
+	ns.run = func(ws [][]byte) {
+		t := s.together()
+		t.run(ss, ws)
+		t.send()
+	}
 	ns.by = func(path uint8) (mesh.ID, bool) {
 		at, _ := ss.snapshot()
 		if path != 0 {
@@ -715,7 +739,7 @@ func (s *Server) asNode(ss *serverSession) *nodeSession {
 		return wayOf(at)
 	}
 	ns.datagrams = func(token uint32, stream uint64, ps [][]byte) bool { return s.sendDatagrams(ss, token, stream, ps) }
-	if st := (&serverStreams{batch: newBatchWriter(s.conn)}); st.batch != nil {
+	if st := (&serverStreams{batch: newBatchWriter(s.conn, s.joins)}); st.batch != nil {
 		st.cur.Store(ss)
 		ns.batch = func(path uint8, token uint32, pkts [][]byte, filler []bool) error {
 			return s.sendStreamBatch(st, path, token, pkts, filler)
@@ -775,7 +799,11 @@ func (x *Mesh) follow(ctx context.Context, c *Client, stands func(s *nodeSession
 					c.lastTX.now()
 					_, _ = tun.Write(w)
 				})
-				ns.mine, ns.door, ns.client = true, door, c
+				ns.mine, ns.door, ns.client, ns.psk = true, door, c, c.cfg().PSK
+				ns.run = func(ws [][]byte) {
+					c.lastTX.now()
+					_ = c.sendRun(l, tun, ws)
+				}
 				ns.by = func(path uint8) (by mesh.ID, ok bool) {
 					w := wireConn(tun)
 					if m, many := tun.(*multiWire); many {
@@ -935,11 +963,11 @@ func (x *Mesh) plan() {
 }
 
 // reachedAt is where a node is reached from outside, as the owner says and as it
-// does itself.
+// does itself: the one says what he will, and the other what is on the internet.
 func reachedAt(n mesh.Node) []netip.AddrPort {
 	to := slices.Clone(n.Cert.At)
 	for _, p := range n.Said.At {
-		if !p.Seen && !p.Near && !slices.Contains(to, p.Addr) {
+		if !p.Seen && !p.Near && open(p.Addr.Addr()) && !slices.Contains(to, p.Addr) {
 			to = append(to, p.Addr)
 		}
 	}
@@ -1074,5 +1102,5 @@ func (x *Mesh) atHome(six bool) (at netip.AddrPort, ok bool) {
 // open reports whether anyone on the internet can send to a.
 func open(a netip.Addr) bool {
 	a = a.Unmap()
-	return a.IsGlobalUnicast() && !a.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(a)
+	return a.IsGlobalUnicast() && !a.IsPrivate() && !sharedNet.Contains(a) && !hostsOwn(a)
 }

@@ -14,7 +14,6 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
-	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
 	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
 	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv6"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
@@ -31,7 +30,7 @@ import (
 // same tunnel (no leak), to a configured overseas resolver.
 type Originator struct {
 	stack    *stack.Stack
-	ep       *channel.Endpoint
+	ep       *line
 	out      func([]byte) error
 	resolver *net.Resolver
 	dnsAddr  tcpip.FullAddress
@@ -61,7 +60,7 @@ func NewOriginator(mtu uint32, local, dnsResolver netip.Addr, out func([]byte) e
 			tcp.NewProtocol, udp.NewProtocol,
 		},
 	})
-	ep := channel.New(512, mtu, "")
+	ep := newLine(mtu)
 	keep := false
 	defer func() {
 		if !keep {
@@ -136,16 +135,11 @@ func (o *Originator) Inject(pkt []byte) {
 
 // Run pumps the stack's outbound packets to the wire until ctx is done.
 func (o *Originator) Run(ctx context.Context) {
-	for {
-		pkb := o.ep.ReadContext(ctx)
-		if pkb == nil {
-			return
-		}
+	o.ep.each(ctx, func(pkb *stack.PacketBuffer) {
 		b := pkb.ToBuffer()
 		_ = o.out(b.Flatten())
 		b.Release()
-		pkb.DecRef()
-	}
+	})
 }
 
 // Close releases the stack.

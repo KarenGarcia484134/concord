@@ -23,15 +23,22 @@ const (
 	strangersRate, strangersBurst = 10000, 10000 // from all of them: a fifteenth of a core
 )
 
-// strangers is the chain that lets what comes to it by no more than so fast.
+// strangers is the chain that lets what comes to it by no more than so fast. What asks for a
+// connection is not counted with what all may send together: the system lets clients through a
+// flood of those (SYN cookies), and a limit would not.
 var strangers = fmt.Sprintf(`	set seen4 { type ipv4_addr; size 16384; flags dynamic,timeout; timeout 10s; }
 	set seen6 { type ipv6_addr; size 16384; flags dynamic,timeout; timeout 10s; }
 	chain stranger {
 		update @seen4 { ip saddr %[1]s } drop
 		update @seen6 { ip6 saddr and ffff:ffff:ffff:ffff:: %[1]s } drop
-		%[2]s drop
+		meta l4proto udp %[2]s drop
+		tcp flags & syn != syn %[2]s drop
 	}`, fmt.Sprintf("limit rate over %d/second burst %d packets", strangerRate, strangerBurst),
 	fmt.Sprintf("limit rate over %d/second burst %d packets", strangersRate, strangersBurst))
+
+// madeUp is an unexpected completion: an error that comes from outside about a packet of 127.0.0.0/8, and none leaves a machine. Linux has such an address in the place of
+// the IPv4 one of whoever is connected by IPv6, and before 7.4 takes the error for theirs, and writes where it should not (CVE-2026-157840).
+const madeUp = `meta l4proto icmp icmp type { destination-unreachable, redirect, time-exceeded, parameter-problem } iifname != "lo" @th,160,8 127 drop`
 
 // A ServerRules is a server's own rules in the nftables of its host, while it runs: a table of
 // their own beside the host's, whose rules all go on holding, so that taking them out is one
@@ -42,9 +49,10 @@ type ServerRules struct {
 	undo  func() // takes them out, and has the host's firewall let the server's ports in no longer
 }
 
-// serverRules is the table named name of the server that listens on ports, in the place of the
-// one that a run that was killed may have left. With free every UDP port of the host that no
-// program has leads to the first of them, and what comes back leaves by the one it was sent to.
+// serverRules is the table named name of the server that listens on ports by UDP, by TCP or by
+// both, in the place of the one that a run that was killed may have left. With free every UDP
+// port of the host that no program has leads to the first of them, and what comes back leaves by
+// the one it was sent to.
 // The kernel looks whether a program has a port, for the first packet of each flow: one that
 // takes it later has it from then on. Where the host sends ports on to others, to a container
 // say, its own rules come first. The host's firewall sees such a packet as one for the server's
@@ -54,7 +62,13 @@ type ServerRules struct {
 // Whose packet it is the kernel's record of connections says: a flow that the server has
 // answered is no new one, and the server answers nobody but its clients, but for strangers
 // under a look (StrangerMark).
-func serverRules(name string, ports []uint16, free bool) string {
+func serverRules(name string, udp, tcp []uint16, free bool) string {
+	ports, dport := udp, "udp dport"
+	if len(udp) == 0 {
+		ports, dport = tcp, "tcp dport"
+	} else if len(tcp) > 0 {
+		dport = "meta l4proto { tcp, udp } th dport"
+	}
 	list := make([]string, len(ports))
 	for i, p := range ports {
 		list[i] = strconv.Itoa(int(p))
@@ -65,8 +79,9 @@ table inet TABLE {
 ` + strangers + `
 	chain comes {
 		type filter hook prerouting priority -150; policy accept;
-		ct state new udp dport PORTS fib daddr type local jump stranger
+		ct state new DPORT PORTS fib daddr type local jump stranger
 		ct mark MARK jump stranger
+		` + madeUp + `
 	}
 	chain goes {
 		type filter hook output priority 0; policy accept;
@@ -91,6 +106,7 @@ table inet TABLE {
 	}
 	return strings.NewReplacer(
 		"TABLE", name,
+		"DPORT", dport,
 		"PORTS", "{ "+strings.Join(list, ", ")+" }",
 		"FIRST", list[0],
 		"MARK", fmt.Sprintf("%#x", StrangerMark),

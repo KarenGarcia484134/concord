@@ -25,16 +25,22 @@ func OpenNAT(tunSubnet string) (undo func()) {
 	if _, wan, err := defaultRoute6(); err == nil && wan != "" && len(v6) > 0 {
 		nets = append(nets, backNet{"ip6", v6[0], wan})
 	}
-	return openNAT(nets)
+	return openNAT(nets, false)
 }
 
-func openNAT(nets []backNet) (undo func()) {
+// openNAT is OpenNAT for nets. At home (lan) it goes without the part of the kernel that knows the host's
+// programs, which OpenWrt comes without: what a stranger sends there comes by the tunnel, where they have no ports.
+func openNAT(nets []backNet, lan bool) (undo func()) {
 	if _, err := exec.LookPath("nft"); err != nil || len(nets) == 0 {
 		return func() {}
 	}
 	name := gatewayNftTable(nets[0].subnet)
 	return kept(func(again bool) func() {
-		if out, err := loadTable("inet "+name, openNATRules(name, nets), again); err != nil {
+		out, err := loadTable("inet "+name, openNATRules(name, nets, "socket transparent { 0, 1 } return"), again)
+		if err != nil && lan {
+			out, err = loadTable("inet "+name, openNATRules(name, nets, ""), again)
+		}
+		if err != nil {
 			log.Printf("netcfg: whom a client has not spoken to first cannot send to it, which games and calls would have: this host's nftables is too old for it, or lacks a part: %v %s", err, bytes.TrimSpace(out))
 			return func() {}
 		}

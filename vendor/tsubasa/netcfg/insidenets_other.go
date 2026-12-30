@@ -4,4 +4,4 @@
 
 package netcfg
 
-func nodesOut(string, []string) (undo func(), err error) { return func() {}, nil }
+func nodesOut(string, []string, []uint16) (undo func(), err error) { return func() {}, nil }

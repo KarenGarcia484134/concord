@@ -320,7 +320,7 @@ func (s *Server) takeUp(ctx context.Context) {
 			}
 			continue
 		}
-		st := &serverStreams{batch: newBatchWriter(s.conn), key: key, from: c.From, overhead: c.Overhead, before312: c.Before312, udpEx: c.UDPEx, waits: c.Waits}
+		st := &serverStreams{batch: newBatchWriter(s.conn, s.joins), key: key, from: c.From, overhead: c.Overhead, before312: c.Before312, udpEx: c.UDPEx, waits: c.Waits}
 		st.told.Store(-1)
 		cfg := s.streamConfig(st, c.Token)
 		cfg.Overhead = c.Overhead

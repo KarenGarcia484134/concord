@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"slices"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/internal/cc"
@@ -63,6 +64,12 @@ import (
 // at both ends, and where that is what holds a session back nothing is lost
 // that would say so.
 //
+// What was found holds for the wires that were compared. One that comes to give
+// less than half of what it did is another, once that is past the debounce (fell):
+// there is no waiting then, and what it did before is held against nobody. (A download had
+// UDP held to a fifteenth in its tenth minute. The next trial was a minute off,
+// was lost to the time before, and the one after it was ten minutes further.)
+//
 // A wire that answers nothing is another matter: the other is taken as soon
 // as a session can be made on it, and there is no waiting.
 //
@@ -73,9 +80,11 @@ type autoWire struct {
 	phase autoPhase // what is going on
 	age   int       // ticks spent seeing whether fake-TCP gets through, or back on the wire kept
 
-	past  []autoTick // the last autoPast ticks of the wire the session keeps
+	past  []autoTick // the last autoPast ticks of the wire the session keeps, since a trial was lost
 	tried []autoTick // those of the wire on trial
 	dead  bool       // the look began because the wire answered nothing
+
+	share float64 // what the other wire gave on trial, of what this one had: 1 where that is not known
 
 	wait int // ticks a look that came to no trial puts the next off for
 	rest int // ticks until the next may begin
@@ -119,6 +128,8 @@ type autoIn struct {
 	lossy   bool          // the wire has lost something of late, either way
 	silent  bool          // nothing put to the server on it is answered
 	back    bool          // on fake-TCP: something is on UDP
+	limps   bool          // the wire's flows are cut after a few datagrams (flows.go),
+	farther bool          // and the other's are not
 	probeUp bool          // the fake-TCP connection asked for got through
 }
 
@@ -134,7 +145,7 @@ const (
 	firstFlight = cc.FirstWindow * 1400 // bytes that go on a path before anything is known of it
 )
 
-func newAutoWire() *autoWire { return &autoWire{wait: autoFirst} }
+func newAutoWire() *autoWire { return &autoWire{wait: autoFirst, share: 1} }
 
 // pause says that for d nothing crossed, and no step was taken.
 func (a *autoWire) pause(d time.Duration) {
@@ -166,11 +177,19 @@ func (a *autoWire) step(in autoIn) autoAct {
 		if a.past = append(a.past, t); len(a.past) > autoPast {
 			a.past = a.past[1:]
 		}
+		if a.fell(in.lossy) {
+			a.past, a.rest = a.past[len(a.past)-autoTicks:], 0
+		}
 	}
 	switch a.phase {
 	case autoSteady:
 		switch {
+		case in.farther:
+			a.dead, a.past, a.rest = false, nil, autoMost*autoFirst
+			return a.move()
 		case in.silent:
+		case in.limps:
+			return actNone // what it delivers says nothing, and how far the other's get is being found out
 		case a.fake && a.dead:
 			// UDP was left for that it answered nothing, not for what it
 			// carries: it has the session back as soon as it does.
@@ -210,6 +229,7 @@ func (a *autoWire) step(in autoIn) autoAct {
 			return actNone
 		}
 		if lo, hi := span(a.past); !better(t, lo, hi) {
+			a.share, a.past = share(t, a.past), nil
 			a.nothing(true)
 			return a.move()
 		}
@@ -227,7 +247,7 @@ func (a *autoWire) step(in autoIn) autoAct {
 		}
 		a.phase, a.rest = autoSteady, autoMost*autoFirst
 		if worse(t, lo, hi) {
-			a.past, a.tried = a.tried, nil
+			a.past, a.tried, a.share = a.tried, nil, share(t, a.tried)
 			return a.move() // it was the wire
 		}
 		a.tried = nil // it was the traffic
@@ -238,7 +258,7 @@ func (a *autoWire) step(in autoIn) autoAct {
 // try moves the session to the other wire: on trial, or, where the one it
 // was on answers nothing, to stay if a session can be made there at all.
 func (a *autoWire) try() autoAct {
-	a.phase, a.tried = autoTrial, nil
+	a.phase, a.tried, a.share = autoTrial, nil, 1
 	if a.dead {
 		a.phase, a.past, a.rest, a.wait = autoSteady, nil, autoFirst, 2*autoFirst
 	}
@@ -266,6 +286,34 @@ func (a *autoWire) nothing(trial bool) {
 		a.rest = a.wait
 		a.wait = min(2*a.wait, autoMost*autoFirst)
 	}
+}
+
+// fell says whether the wire has come to give far less, debounced: each of its last autoTicks
+// ticks less than half of what it gave through the transfer before them, and less of it
+// than the other wire is known to give. The transfer has to go on, or it is the
+// application that wants less; of one held to very little that shows by the loss alone.
+func (a *autoWire) fell(lossy bool) bool {
+	n := max(len(a.past)-autoTicks, 0)
+	before := transfer(a.past[:n])
+	if len(before) < autoTicks {
+		return false
+	}
+	for _, t := range a.past[n:] {
+		if t.bytes == 0 || !t.asked && !lossy || share(t, before) >= min(a.share, 0.5) {
+			return false
+		}
+	}
+	return true
+}
+
+// share is the bytes of t, as a part of those of the middle one of ts.
+func share(t autoTick, ts []autoTick) float64 {
+	bytes := make([]uint64, len(ts))
+	for i := range ts {
+		bytes[i] = ts[i].bytes
+	}
+	slices.Sort(bytes)
+	return float64(t.bytes) / float64(max(bytes[len(bytes)/2], 1))
 }
 
 // span is the least and the most of ts: of the bytes, and of the round trips

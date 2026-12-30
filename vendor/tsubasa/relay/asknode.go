@@ -116,7 +116,7 @@ type askedAt struct {
 func (c *Client) askNode(ctx context.Context, old *link.Link, tun wireConn, stays bool) (d dialed, ok bool) {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	x := c.cfg.Mesh
+	x := c.cfg().Mesh
 	all := c.newAsks(old)
 	all.anew()
 	began, got := time.Now(), make(chan dialed)
@@ -135,7 +135,7 @@ func (c *Client) askNode(ctx context.Context, old *link.Link, tun wireConn, stay
 	late := time.NewTimer(tcpAfter)
 	defer late.Stop()
 	tcp := false
-	word, moves := x.wordOf(c.cfg.node), x.moves.Load()
+	word, moves := x.wordOf(c.cfg().node), x.moves.Load()
 	from := map[netip.AddrPort]netip.Addr{}
 	goes := func(to netip.AddrPort) (ip netip.Addr) {
 		if isWay(to) {
@@ -143,7 +143,7 @@ func (c *Client) askNode(ctx context.Context, old *link.Link, tun wireConn, stay
 		}
 		ip, ok := from[to]
 		if !ok {
-			out, _, _ := c.cfg.wayOut(net.UDPAddrFromAddrPort(to)) // nowhere, without a network
+			out, _, _ := c.cfg().wayOut(net.UDPAddrFromAddrPort(to)) // nowhere, without a network
 			ip, _ = netip.AddrFromSlice(out)
 			from[to] = ip
 		}
@@ -159,7 +159,7 @@ func (c *Client) askNode(ctx context.Context, old *link.Link, tun wireConn, stay
 			}
 		}
 		anew := false
-		if w := x.wordOf(c.cfg.node); w != word {
+		if w := x.wordOf(c.cfg().node); w != word {
 			word, anew = w, true
 		}
 		if m := x.moves.Load(); m != moves {
@@ -174,11 +174,11 @@ func (c *Client) askNode(ctx context.Context, old *link.Link, tun wireConn, stay
 			all.anew()
 		}
 		at := map[askedAt]bool{}
-		for _, a := range c.cfg.further() {
+		for _, a := range c.cfg().further() {
 			at[askedAt{a, false, goes(a)}] = true
 		}
-		if tcp && c.cfg.straight != nil {
-			for _, a := range c.cfg.straight() {
+		if tcp && c.cfg().straight != nil {
+			for _, a := range c.cfg().straight() {
 				at[askedAt{a, true, goes(a)}] = true
 			}
 		}
@@ -203,7 +203,7 @@ func (c *Client) askNode(ctx context.Context, old *link.Link, tun wireConn, stay
 		case <-told:
 		case <-heard:
 		case <-late.C:
-			tcp = c.cfg.Transport == "auto"
+			tcp = c.cfg().Transport == "auto"
 		}
 	}
 }
@@ -212,10 +212,10 @@ func (c *Client) askNode(ctx context.Context, old *link.Link, tun wireConn, stay
 // far it is is known by the session there was or by the map, and else as soon as in any
 // handshake; and how seldom at the most.
 func (c *Client) newAsks(old *link.Link) *asks {
-	x := c.cfg.Mesh
+	x := c.cfg().Mesh
 	x.mu.Lock()
-	way, _ := x.m.Way(x.m.Self(), c.cfg.node)
-	invited := x.m.Node(c.cfg.node).Cert.Can&mesh.Invited != 0
+	way, _ := x.m.Way(x.m.Self(), c.cfg().node)
+	invited := x.m.Node(c.cfg().node).Cert.Can&mesh.Invited != 0
 	x.mu.Unlock()
 	a, took := &asks{least: handshakeRetry, most: askMost}, way.RTT
 	if old != nil {
@@ -239,15 +239,15 @@ func askSoon(took time.Duration) time.Duration {
 func (c *Client) askAt(a *ask, at askedAt, got chan<- dialed) {
 	addr := net.UDPAddrFromAddrPort(at.at)
 	for a.ctx.Err() == nil {
-		cfg := c.cfg.on(at.tcp)
+		cfg := c.cfg().on(at.tcp)
 		cfg.ask = a
 		cfg.door = c.door.Load() && !at.tcp && !isWay(at.at)
-		d := dialed{addr: addr, underTCP: at.tcp, door: cfg.door}
+		d := dialed{by: c.cfg(), addr: addr, underTCP: at.tcp, door: cfg.door}
 		if !isWay(at.at) {
 			d.from, cfg.mtu, _ = cfg.wayOut(addr)
 			d.mtu = cfg.mtu
 		}
-		if d.tun, d.link, d.err = dialHandshake(addr, cfg, c.obf); d.err != nil {
+		if d.tun, d.link, d.err = dialHandshake(addr, cfg, c.cfg().obf); d.err != nil {
 			a.rest(a.again(time.Now())) // it cannot be sent to from here, or left the keys half made
 			continue
 		}
@@ -276,8 +276,8 @@ func (c *Client) wants(l *link.Link) (why string, stays bool) {
 	case c.door.Load() && !atDoor && !isWay(began): // by another it has no need to
 		return "it is to go from this node's door", false
 	}
-	if m := c.cfg.Mesh.moves.Load(); m != c.movedAt { // else what follows opens a socket for nothing
-		if now, _, err := c.cfg.wayOut(net.UDPAddrFromAddrPort(began)); err == nil && out != nil && !isWay(began) && !now.Equal(out) {
+	if m := c.cfg().Mesh.moves.Load(); m != c.movedAt { // else what follows opens a socket for nothing
+		if now, _, err := c.cfg().wayOut(net.UDPAddrFromAddrPort(began)); err == nil && out != nil && !isWay(began) && !now.Equal(out) {
 			return "this machine goes out from elsewhere now", false
 		}
 		c.movedAt = m
@@ -294,7 +294,7 @@ func (c *Client) keepNode(ctx context.Context) {
 		c.mu.Unlock()
 		told := l.PathNews()
 		if why, stays := c.wants(l); why != "" {
-			c.cfg.logf("%s: asking for another", why)
+			c.cfg().logf("%s: asking for another", why)
 			if c.askAndHave(ctx, l, tun, stays); ctx.Err() == nil {
 				continue
 			}
@@ -321,7 +321,7 @@ func (c *Client) askAndHave(ctx context.Context, old *link.Link, tun wireConn, s
 		_ = d.tun.Close()
 		return
 	}
-	c.movedAt = c.cfg.Mesh.moves.Load()
+	c.movedAt = c.cfg().Mesh.moves.Load()
 	c.install(d)
 }
 

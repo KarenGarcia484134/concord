@@ -15,10 +15,10 @@ import (
 // widths runs f with each width this processor has.
 func widths(t *testing.T, f func(t *testing.T)) {
 	if width == 0 {
-		t.Skip("this processor has no wide AES: the standard library does the work")
+		t.Skip("this processor has no AES that is used: the standard library does the work")
 	}
 	defer func(w int) { width = w }(width)
-	for _, w := range []int{512, 256} {
+	for _, w := range []int{512, 256, 128} {
 		if w <= width {
 			width = w
 			t.Run(strconv.Itoa(w), f)

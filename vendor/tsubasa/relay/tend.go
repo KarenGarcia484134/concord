@@ -5,9 +5,11 @@ package relay
 import (
 	"context"
 	mrand "math/rand/v2"
+	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
 )
 
@@ -57,23 +59,40 @@ func (s *Server) tend(ctx context.Context, ss *serverSession) {
 	}
 }
 
+// thirdsPass notes that the next handshake with the session's server may go in thirds (Sites), once
+// datagrams as long as those have passed both ways. What passes under TCP headers says nothing of UDP.
+func (c *Client) thirdsPass(l *link.Link) bool {
+	if !l.Has(crypto.CapThirds) || !l.BothWays() {
+		return false
+	}
+	c.mu.Lock()
+	server, from, underTCP := c.sessionOf, c.wayOut, c.underTCP
+	c.mu.Unlock()
+	_, apart := l.ApartPath()
+	if at, err := netip.ParseAddrPort(server); err == nil && from != nil && !underTCP && !apart {
+		c.cfg().Sites.passes(at.Addr(), from)
+	}
+	return true
+}
+
 // tend looks after the client's session, and after the one that takes its
 // place when it has one.
 func (c *Client) tend(ctx context.Context) {
-	a := asker{cfg: c.cfg, who: "client"}
+	a := asker{who: "client"}
 	var stand pathLog
 	var on *link.Link
+	var long bool // thirdsPass
 	for {
 		changed := c.changed.Next()
 		c.mu.Lock()
-		l, tun, server := c.link, c.tun, c.sessionOf
+		l, tun, server, s := c.link, c.tun, c.sessionOf, c.cfg()
 		c.mu.Unlock()
 		var due <-chan time.Time
 		var paths <-chan struct{}
 		if l != nil {
 			now := time.Now()
 			if l != on { // the session is told first what is asked of it
-				on = l
+				on, a.cfg, long = l, s.Config, false
 				tellTo(tun, a.begin(l, server, &a))
 			}
 			for _, w := range l.Round(now) {
@@ -82,15 +101,17 @@ func (c *Client) tend(ctx context.Context) {
 			tellTo(tun, a.round(l, now))
 			if of, longest := l.Vanished(), l.Reached(); of > 0 || longest > 0 {
 				if longest > 0 {
-					c.cfg.logf("nothing longer than %d bytes arrives at the server", longest)
+					c.cfg().logf("nothing longer than %d bytes arrives at the server", longest)
 				} else {
-					c.cfg.logf("nothing of about %d bytes arrives at the server, and other lengths do", of)
+					c.cfg().logf("nothing of about %d bytes arrives at the server, and other lengths do", of)
 				}
-				if c.cal != nil {
-					c.cal.Look()
+				if cal := c.cal.Load(); cal != nil {
+					cal.Look()
 				}
 			}
-			if l.Silent() {
+			long = long || c.thirdsPass(l)
+			c.goOn(l, tun)
+			if c.silent(l) {
 				c.tell()
 				select {
 				case c.silence <- l:
@@ -98,7 +119,7 @@ func (c *Client) tend(ctx context.Context) {
 				}
 			}
 			if line := stand.news(l, now); line != "" {
-				c.cfg.logf("paths (* carries traffic): %s", line)
+				c.cfg().logf("paths (* carries traffic): %s", line)
 			}
 			due, paths = l.Alarm(), l.PathNews()
 		}

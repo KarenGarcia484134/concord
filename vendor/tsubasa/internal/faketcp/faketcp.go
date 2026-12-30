@@ -18,8 +18,9 @@ package faketcp
 import (
 	"encoding/binary"
 	"errors"
-	"math/bits"
 	"net/netip"
+
+	"github.com/AFK-in-RL/tsubasa/checksum"
 )
 
 // TCP flag bits.
@@ -97,7 +98,7 @@ func putHeader(b []byte, s segment, n int) int {
 		src, dst := s.srcIP.As4(), s.dstIP.As4()
 		copy(b[12:16], src[:])
 		copy(b[16:20], dst[:])
-		binary.BigEndian.PutUint16(b[10:12], checksum(b[:ipv4HdrLen]))
+		binary.BigEndian.PutUint16(b[10:12], checksum.Fold(checksum.Add(0, b[:ipv4HdrLen])))
 	} else {
 		ip = ipv6HdrLen
 		binary.BigEndian.PutUint32(b[0:4], 6<<28|s.label)
@@ -116,7 +117,7 @@ func putHeader(b []byte, s segment, n int) int {
 	t[12] = byte(hdr/4) << 4 // data offset, in words
 	t[13] = s.flags
 	binary.BigEndian.PutUint16(t[14:16], s.window)
-	binary.BigEndian.PutUint16(t[16:18], ^finish(pseudo(s.srcIP, s.dstIP, hdr+n)))
+	binary.BigEndian.PutUint16(t[16:18], ^checksum.Fold(pseudo(s.srcIP, s.dstIP, hdr+n)))
 	t[18], t[19] = 0, 0
 	copy(t[tcpHdrLen:], s.options)
 	return ip + hdr
@@ -125,7 +126,7 @@ func putHeader(b []byte, s segment, n int) int {
 // complete finishes the TCP checksum of a header of putHeader's, with so many bytes of options, over payload.
 func complete(hdr []byte, options int, payload []byte) {
 	t := hdr[len(hdr)-options-tcpHdrLen:]
-	binary.BigEndian.PutUint16(t[16:18], finish(sum(sum(0, t), payload)))
+	binary.BigEndian.PutUint16(t[16:18], checksum.Fold(checksum.Add(checksum.Add(0, t), payload)))
 }
 
 // parsePacket decodes an IP+TCP packet, verifying the TCP checksum.
@@ -141,7 +142,7 @@ func parsePacket(b []byte) (segment, error) {
 // leaves in its place that has checked it and joined others to it.
 func (s *segment) sound() bool {
 	beside := pseudo(s.srcIP, s.dstIP, len(s.whole))
-	return binary.BigEndian.Uint16(s.whole[16:]) == ^finish(beside) || finish(sum(beside, s.whole)) == 0
+	return binary.BigEndian.Uint16(s.whole[16:]) == ^checksum.Fold(beside) || checksum.Fold(checksum.Add(beside, s.whole)) == 0
 }
 
 // record is the length of the TLS record of application data at the start of b, 0 if
@@ -202,42 +203,6 @@ func parse(b []byte) (segment, error) {
 	return s, nil
 }
 
-// checksum is the one's-complement Internet checksum over b.
-func checksum(b []byte) uint16 { return finish(sum(0, b)) }
-
-// sum adds b to a one's-complement sum, eight bytes at a time and little end
-// first, which only turns the result's two bytes round: finish turns them
-// back. All but the last b of a sum are of even length.
-func sum(s uint64, b []byte) uint64 {
-	var c uint64
-	for ; len(b) >= 64; b = b[64:] {
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b), 0)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[8:]), c)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[16:]), c)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[24:]), c)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[32:]), c)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[40:]), c)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[48:]), c)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(b[56:]), c)
-		s += c
-	}
-	for len(b) > 0 {
-		var last [8]byte
-		n := copy(last[:], b)
-		s, c = bits.Add64(s, binary.LittleEndian.Uint64(last[:]), 0)
-		s += c
-		b = b[n:]
-	}
-	return s
-}
-
-func finish(s uint64) uint16 {
-	for s>>16 != 0 {
-		s = s&0xffff + s>>16
-	}
-	return ^bits.ReverseBytes16(uint16(s))
-}
-
 // pseudo is the sum of what goes into the checksum of a segment of n bytes beside it.
 func pseudo(src, dst netip.Addr, n int) uint64 {
 	var b [2*16 + 4]byte
@@ -252,5 +217,5 @@ func pseudo(src, dst netip.Addr, n int) uint64 {
 	}
 	b[at+1] = 6
 	binary.BigEndian.PutUint16(b[at+2:], uint16(n))
-	return sum(0, b[:at+4])
+	return checksum.Add(0, b[:at+4])
 }

@@ -46,6 +46,10 @@ func newRouteSet(t *routeTable, kind string, want func(out routeSpec) []routeSpe
 // lay makes the table hold what is wanted, the way outside being out. It returns the routes in
 // whose place there is somebody else's.
 func (s *routeSet) lay(out routeSpec) (taken []routeSpec, err error) {
+	want := s.want(out)
+	if s.t.leave != nil {
+		s.t.leave(s, want)
+	}
 	now, err := s.t.snapshot()
 	if err != nil {
 		return nil, fmt.Errorf("netcfg: read the routes: %w", err)
@@ -64,7 +68,7 @@ func (s *routeSet) lay(out routeSpec) (taken []routeSpec, err error) {
 	var next, may []routeSpec // what is to be there, and what else may be until it is
 	var changes []routeChange
 	made, seen := 0, map[string]bool{}
-	for _, r := range s.want(out) {
+	for _, r := range want {
 		if seen[r.prefix] {
 			continue
 		}

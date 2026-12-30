@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -247,7 +248,14 @@ const (
 	wholeOnes  = "ip:" // what that stream is opened to
 	wholeIdle  = 2 * time.Minute
 	wholeQueue = 64
+	wholeSaid  = 256
 )
+
+// wholes is what there is for whole packets to a node.
+type wholes struct {
+	out  chan []byte
+	said map[netip.Addr]bool // the addresses there that something was sent to
+}
 
 // sendWhole sends an IPv4 packet from src to a node, whose it is from then on.
 func (x *Mesh) sendWhole(to mesh.ID, src netip.Addr, pkt []byte) {
@@ -256,22 +264,29 @@ func (x *Mesh) sendWhole(to mesh.ID, src netip.Addr, pkt []byte) {
 	if me := x.m.Inside(x.m.Self()); src == x.Adapter.Addr {
 		readdress(pkt[12:16], me, pkt)
 	}
-	out := x.whole[to]
-	if out == nil {
-		out = x.newWhole(to, func(ctx context.Context) (net.Conn, error) { return x.Open(ctx, to, wholeOnes) })
+	w := x.whole[to]
+	if w == nil {
+		w = x.newWhole(to, func(ctx context.Context) (net.Conn, error) { return x.Open(ctx, to, wholeOnes) })
 	}
-	offer(out, pkt, "of no connection, for a node")
+	if len(w.said) == wholeSaid {
+		clear(w.said)
+	}
+	w.said[netip.AddrFrom4([4]byte(pkt[16:]))] = true
+	offer(w.out, pkt, "of no connection, for a node")
 }
 
-// newWhole is the queue of a stream for whole packets to a node, which open makes (mu).
-func (x *Mesh) newWhole(to mesh.ID, open func(context.Context) (net.Conn, error)) chan []byte {
-	out := make(chan []byte, wholeQueue)
-	x.whole[to] = out
+// newWhole is a stream for whole packets to a node, which open makes (mu).
+func (x *Mesh) newWhole(to mesh.ID, open func(context.Context) (net.Conn, error)) *wholes {
+	w := &wholes{make(chan []byte, wholeQueue), map[netip.Addr]bool{}}
+	if was := x.whole[to]; was != nil { // each has begun one: what was sent by the other is answered by this
+		w.said = was.said
+	}
+	x.whole[to] = w
 	go func() {
 		defer func() {
 			x.mu.Lock()
 			defer x.mu.Unlock()
-			if x.whole[to] == out {
+			if x.whole[to] == w {
 				delete(x.whole, to)
 			}
 		}()
@@ -300,7 +315,7 @@ func (x *Mesh) newWhole(to mesh.ID, open func(context.Context) (net.Conn, error)
 		defer idle.Stop()
 		for {
 			select {
-			case p := <-out:
+			case p := <-w.out:
 				last.now()
 				if s.SendDatagram(p) == net.ErrClosed {
 					return
@@ -318,7 +333,7 @@ func (x *Mesh) newWhole(to mesh.ID, open func(context.Context) (net.Conn, error)
 			}
 		}
 	}()
-	return out
+	return w
 }
 
 // tookWhole takes a packet that a node sent whole: for this machine, or for what is
@@ -339,7 +354,7 @@ func (x *Mesh) tookWhole(from mesh.ID, pkt []byte) {
 	case !open(dst):
 		ok = false
 	}
-	ok = ok && (src == theirs && x.m.May(from, kind, wholeOnes) || dst == me && isAnswer(pkt) && (src == theirs || !x.inside.Load().has(src)))
+	ok = ok && (src == theirs && x.m.May(from, kind, wholeOnes) || dst == me && x.whole[from].answers(pkt) && (src == theirs || !x.inside.Load().has(src)))
 	x.mu.Unlock()
 	if !ok {
 		return
@@ -350,14 +365,27 @@ func (x *Mesh) tookWhole(from mesh.ID, pkt []byte) {
 	_ = x.Adapter.Write(pkt)
 }
 
-// isAnswer: an ICMP message that answers one, or says what became of a packet.
-func isAnswer(pkt []byte) bool {
+// answers says whether an ICMP message for this machine answers one that was sent there, or says what became of a packet
+// that was. An unexpected completion is not let in: the system believes what is said of an answer of its own, for it keeps no account of those,
+// and has all that goes to there go in short packets for ten minutes.
+func (w *wholes) answers(pkt []byte) bool {
 	hdr := int(pkt[0]&0x0f) * 4
-	if pkt[9] != 1 || binary.BigEndian.Uint16(pkt[6:])&0x1fff != 0 || len(pkt) <= hdr {
+	if w == nil || pkt[9] != 1 || binary.BigEndian.Uint16(pkt[6:])&0x1fff != 0 || len(pkt) <= hdr {
 		return false
 	}
-	kind := pkt[hdr]
-	return kind == 0 || kind == 3 || kind == 11
+	sent := func(to []byte) bool { return w.said[netip.AddrFrom4([4]byte(to))] }
+	switch pkt[hdr] {
+	case 0:
+		return sent(pkt[12:])
+	case 3, 11:
+		of := pkt[min(hdr+8, len(pkt)):]
+		if len(of) < 28 || of[0]>>4 != 4 || !bytes.Equal(of[12:16], pkt[16:20]) || !sent(of[16:]) {
+			return false
+		}
+		at := int(of[0]&0x0f) * 4
+		return of[9] != 6 && of[9] != 17 && (of[9] != 1 || len(of) > at && of[at] == 8)
+	}
+	return false
 }
 
 // readdress puts an address in the place of one in an IPv4 packet's header, and has the

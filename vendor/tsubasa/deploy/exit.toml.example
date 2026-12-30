@@ -28,12 +28,18 @@ streams  = true            # open the clients' TCP connections here: yamabiko se
 fec      = true            # error correction: the client has [fec] enabled = true
 multi    = true            # more than one client, each with a tun-addr of its own: 10.9.0.2, 10.9.0.3, ...
 
+# Where the clients' networks slow UDP down or stop it: the same port under TCP
+# headers as well (fake-TCP). Open it for TCP too in the provider's firewall, and
+# let no other program have it. What a client then sets is at the end of this file.
+# transport = "auto"
+
 # This host's own firewall it sees to itself, by rules that go when it ends, and
 # the log says which (docs/how-it-works.md). To have it left alone:
 # firewall = false
 
 # The clients are kept apart: a packet from one for another's inner address is
-# dropped. To let them reach each other through this machine:
+# dropped. To let them reach each other through this machine (a yamabiko that
+# they are to reach needs let-in = true as well):
 # client-to-client = true
 
 # The speed this machine's port is sold at, if its provider states one: what
@@ -58,7 +64,9 @@ multi    = true            # more than one client, each with a tun-addr of its o
 # out  = "attic"
 
 # Where the server says on this machine what it carries and for whom, and takes
-# changes (docs/how-it-works.md, "Changing clients while the server runs"):
+# changes (docs/how-it-works.md, "Changing clients while the server runs"). It is
+# a file for who may write this one. At "127.0.0.1:PORT" anybody on the machine can
+# ask, and has the clients, their connections and the reload alone:
 # control = "unix:/run/tsubasa-tun.sock"
 
 # The password is read from TSUBASA_PASSWORD in the environment, so that it is
@@ -77,7 +85,13 @@ multi    = true            # more than one client, each with a tun-addr of its o
 #   exits    = ["home=exit.example.net:15300"]
 #   tun-addr = "10.9.0.2/24"   # with no administrator rights: socks-listen = "127.0.0.1:1080" in its place
 #
+#   # With transport = "auto" above, where UDP is slowed down or stopped (on Linux,
+#   # and on Windows with WinDivert beside yamabiko):
+#   # transport = "faketcp"    # or "faketcp-auto": UDP, and this where it delivers more
+#   # paths     = 4            # four connections of it, where a network holds each to a speed
+#
 #   [route]
+#   domestic = "none"          # or a country's code, as "jp": its networks then stay off the tunnel. Left out, it is "cn"
 #   ipv6 = "tunnel"            # with tun-addr = "10.9.0.2/24,fd09::2/64", if this file's tun-addr has an IPv6 network
 #
 #   [fec]

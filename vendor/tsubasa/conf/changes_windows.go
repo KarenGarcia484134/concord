@@ -20,11 +20,12 @@ func watch(ctx context.Context, dir, _ string, stir func()) error {
 		return err
 	}
 	context.AfterFunc(ctx, func() { _ = windows.SetEvent(over) })
+	either := &[...]windows.Handle{h, over} // not on a stack (tun.Device)
 	go func() {
 		defer windows.CloseHandle(over)
 		defer windows.FindCloseChangeNotification(h)
 		for {
-			if s, err := windows.WaitForMultipleObjects([]windows.Handle{h, over}, false, windows.INFINITE); err != nil || s != windows.WAIT_OBJECT_0 {
+			if s, err := windows.WaitForMultipleObjects(either[:], false, windows.INFINITE); err != nil || s != windows.WAIT_OBJECT_0 {
 				return
 			}
 			stir()

@@ -12,10 +12,12 @@
 //
 //	[section]                   # a table; following keys belong to it
 //	key = value                 # addressed as "section.key"
+//	"key" = value               # the same; TOML wants the quotes where a letter is not of ASCII
 //
 // Values:
 //
 //	"quoted string"   -> string (Go-style escapes, as emitted by strconv.Quote)
+//	'quoted string'   -> string, as it stands
 //	bare-token        -> string (anything up to a trailing # / end of line)
 //	true | false      -> bool
 //	123  | -7         -> int
@@ -32,11 +34,14 @@
 package conf
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Doc is a parsed config document. Safe for concurrent reads.
@@ -61,7 +66,8 @@ func ParseFile(path string) (*Doc, error) {
 	return d, nil
 }
 
-// Parse parses config bytes.
+// Parse parses config bytes. What is wrong it says by the line and not by what is on it: that may be a password,
+// or of a file that is no configuration, and whoever is told may be on another machine.
 func Parse(b []byte) (*Doc, error) {
 	d := &Doc{vals: map[string][]string{}, array: map[string]bool{}}
 	section := ""
@@ -75,30 +81,33 @@ func Parse(b []byte) (*Doc, error) {
 		}
 		if strings.HasPrefix(line, "[") {
 			if !strings.HasSuffix(line, "]") {
-				return nil, fmt.Errorf("line %d: malformed table header %q", n+1, line)
+				return nil, fmt.Errorf("line %d: a table header without its ]", n+1)
 			}
 			section = strings.TrimSpace(line[1 : len(line)-1])
-			if !validName(section) {
-				return nil, fmt.Errorf("line %d: invalid table header %q", n+1, section)
+			if !ValidName(section) {
+				return nil, fmt.Errorf("line %d: invalid table header", n+1)
 			}
 			continue
 		}
 		eq := strings.IndexByte(line, '=')
 		if eq < 0 {
-			return nil, fmt.Errorf("line %d: expected key = value, got %q", n+1, line)
+			return nil, fmt.Errorf("line %d: expected key = value", n+1)
 		}
 		key := strings.TrimSpace(line[:eq])
-		if !validName(key) {
-			return nil, fmt.Errorf("line %d: invalid key %q", n+1, key)
+		if len(key) > 2 && key[0] == '"' && key[len(key)-1] == '"' {
+			key = key[1 : len(key)-1]
+		}
+		if !ValidName(key) {
+			return nil, fmt.Errorf("line %d: invalid key", n+1)
 		}
 		full := key
 		if section != "" {
 			full = section + "." + key
 		}
 		rhs := strings.TrimSpace(line[eq+1:])
-		// An array goes on to its closing bracket. A line that opens a table
-		// is none of it: the bracket was left out. Joined by newlines, which
-		// no quoted string may hold.
+		// An array goes on to its eop, the closing bracket. A line that opens
+		// a table is none of it: the bracket was left out. Joined by newlines,
+		// which no quoted string may hold.
 		for strings.HasPrefix(rhs, "[") && !strings.HasSuffix(rhs, "]") && next < len(lines) {
 			more := strings.TrimSpace(stripComment(lines[next]))
 			if strings.HasPrefix(more, "[") {
@@ -123,35 +132,50 @@ func Parse(b []byte) (*Doc, error) {
 	return d, nil
 }
 
-func validName(s string) bool {
-	if s == "" {
-		return false
-	}
+// ValidName reports whether s can be a key: letters of any script, digits, '-' and '_'.
+func ValidName(s string) bool {
 	for _, r := range s {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9') || r == '_' || r == '-') {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) && r != '_' && r != '-' {
 			return false
 		}
 	}
-	return true
+	return s != "" && utf8.ValidString(s)
+}
+
+// Key is s as a file has it: in quotes, where TOML wants them.
+func Key(s string) string {
+	for _, r := range s {
+		if r >= utf8.RuneSelf {
+			return `"` + s + `"`
+		}
+	}
+	return s
+}
+
+// unquoted is where the first of is in s that is in no string, or -1 and whether s ends in one. A ' begins one only where a
+// value does: elsewhere it is one of a bare word's.
+func unquoted(s string, of byte) (at int, open bool) {
+	in, begins := byte(0), true
+	for i := range len(s) {
+		switch c := s[i]; {
+		case c == in && (c == '\'' || !isEscaped(s, i)):
+			in = 0
+		case in != 0:
+		case c == '"' && !isEscaped(s, i), c == '\'' && begins:
+			in, begins = c, false
+		case c == of:
+			return i, false
+		default:
+			begins = strings.IndexByte("=[,", c) >= 0 || begins && unicode.IsSpace(rune(c))
+		}
+	}
+	return -1, in != 0
 }
 
 // stripComment removes a trailing # comment that lies outside any quoted string.
 func stripComment(s string) string {
-	inQuote := false
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '"':
-			// a backslash-escaped quote does not toggle the quote state
-			if isEscaped(s, i) {
-				continue
-			}
-			inQuote = !inQuote
-		case '#':
-			if !inQuote {
-				return s[:i]
-			}
-		}
+	if i, _ := unquoted(s, '#'); i >= 0 {
+		return s[:i]
 	}
 	return s
 }
@@ -202,27 +226,24 @@ func parseValue(s string) ([]string, error) {
 }
 
 // splitTopLevel splits an array body on commas that are outside quotes.
-func splitTopLevel(s string) ([]string, error) {
-	var parts []string
-	var b strings.Builder
-	inQuote := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '"' && !isEscaped(s, i) {
-			inQuote = !inQuote
+func splitTopLevel(s string) (parts []string, err error) {
+	for rest := s; ; {
+		i, open := unquoted(rest, ',')
+		if open {
+			return nil, notClosed(s)
+		} else if i < 0 {
+			return append(parts, rest), nil
 		}
-		if c == ',' && !inQuote {
-			parts = append(parts, b.String())
-			b.Reset()
-			continue
-		}
-		b.WriteByte(c)
+		parts, rest = append(parts, rest[:i]), rest[i+1:]
 	}
-	if inQuote {
-		return nil, fmt.Errorf("unterminated quoted string")
+}
+
+// notClosed is what is wrong with s, a string in which does not end.
+func notClosed(s string) error {
+	if strings.Contains(s, `"""`) || strings.Contains(s, "'''") {
+		return fmt.Errorf("a string over several lines is not read: write it in one, or what is in it into a file of its own")
 	}
-	parts = append(parts, b.String())
-	return parts, nil
+	return fmt.Errorf("unterminated quoted string")
 }
 
 // parseAtom decodes one quoted value or validates a bare token.
@@ -230,14 +251,20 @@ func parseAtom(s string) (string, error) {
 	if s == "" {
 		return "", fmt.Errorf("missing value")
 	}
+	if s[0] == '\'' {
+		if s = s[1:]; s == "" || strings.IndexByte(s, '\'') != len(s)-1 {
+			return "", notClosed("'" + s)
+		}
+		return s[:len(s)-1], nil
+	}
 	if s[0] != '"' {
 		if strings.ContainsAny(s, `"[]`) {
-			return "", fmt.Errorf("unexpected quote in value %q", s)
+			return "", errors.New("unexpected quote in a value")
 		}
 		return s, nil
 	}
-	if len(s) < 2 || s[len(s)-1] != '"' || isEscaped(s, len(s)-1) {
-		return "", fmt.Errorf("unterminated quoted string")
+	if len(s) < 2 || s[len(s)-1] != '"' || isEscaped(s, len(s)-1) || strings.HasPrefix(s, `"""`) {
+		return "", notClosed(s)
 	}
 	v, err := strconv.Unquote(s)
 	if err != nil {

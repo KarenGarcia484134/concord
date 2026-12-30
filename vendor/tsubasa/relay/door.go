@@ -36,7 +36,7 @@ import (
 // the session is in use and has no path of its own (opens).
 //
 // A router that shows one socket at another port to each it sends to cannot be met
-// so: the node then says nothing of where it is seen, and stays by way of others.
+// so, and the node stays by way of others. It says where it is seen all the same, for those behind the same router.
 //
 // Behind one router two go to each other on the network there, also where one of them can
 // be sent to from outside, its router forwarding a port: the way out and in again is the
@@ -251,13 +251,9 @@ func (x *Mesh) reach(now time.Time) {
 	place := slices.Clip(x.at)
 	near, _ := x.atHome(false)
 	if len(place) == 0 && len(x.m.Node(x.m.Self()).Cert.At) == 0 {
-		seen, ok := agreed(x.seen)
-		if len(x.seen) == 0 && x.seenAt.IsValid() {
-			seen, ok = x.seenAt, true
-		}
-		if ok {
-			place = append(place, mesh.Place{Addr: seen, Seen: true})
-			if near.IsValid() && near.Addr() != seen.Addr() {
+		if seen, ok := x.doorAt(); ok {
+			place = append(place, seen)
+			if near.IsValid() && near.Addr() != seen.Addr.Addr() {
 				place = append(place, mesh.Place{Addr: near, Near: true})
 			}
 		}
@@ -273,26 +269,36 @@ func (x *Mesh) reach(now time.Time) {
 	}
 }
 
-// agreed is where most of those who see a door say that it is, if more than one says
-// that or nobody anything else. Those on this side of the router, who see it where
-// only they can, have no say if there are others.
-func agreed(seen map[mesh.ID]netip.AddrPort) (at netip.AddrPort, ok bool) {
-	outside := false
-	for _, a := range seen {
-		outside = outside || open(a.Addr())
+// doorAt is where the other nodes see this one's door, or, if none does, the table, and whether the router moves
+// it. Those on this side of the router, who see it where only they can, have no say if there are others.
+func (x *Mesh) doorAt() (at mesh.Place, ok bool) {
+	all := slices.Collect(maps.Values(x.seen))
+	outside := func(a netip.AddrPort) bool { return open(a.Addr()) }
+	if slices.ContainsFunc(all, outside) {
+		all = slices.DeleteFunc(all, func(a netip.AddrPort) bool { return !outside(a) })
 	}
-	say := map[netip.AddrPort]int{}
-	for _, a := range seen {
-		if open(a.Addr()) || !outside {
-			say[a]++
+	if len(all) == 0 {
+		return x.seenAt, x.seenAt.Addr.IsValid()
+	}
+	a, says, port := agreed(all)
+	return mesh.Place{Addr: a, Seen: true, Moves: says > 1 && port == 1}, says > 1 || says == len(all)
+}
+
+// agreed is where most of those who see a door say that it is, how many say that address, and how many the
+// port as well. A router may show it at another port to each. The port is nobody's then, but who comes
+// from the same address is behind the same router.
+func agreed(all []netip.AddrPort) (at netip.AddrPort, says, port int) {
+	hosts, ports := map[netip.Addr]int{}, map[netip.AddrPort]int{}
+	for _, a := range all {
+		hosts[a.Addr()]++
+		ports[a]++
+	}
+	for a, n := range ports {
+		if h := hosts[a.Addr()]; h > says || h == says && (n > port || n == port && a.Compare(at) < 0) {
+			at, says, port = a, h, n
 		}
 	}
-	for a, n := range say {
-		if n > say[at] || n == say[at] && a.Compare(at) < 0 {
-			at = a
-		}
-	}
-	return at, say[at] > 1 || len(say) == 1
+	return at, says, port
 }
 
 // opens is where something is to be sent now to have this node's router let in the
@@ -342,8 +348,8 @@ func (x *Mesh) meet(id mesh.ID) (at []netip.AddrPort) {
 	for _, a := range x.from {
 		mine = append(mine, a)
 	}
-	if x.seenAt.IsValid() {
-		mine = append(mine, x.seenAt.Addr())
+	if x.seenAt.Addr.IsValid() {
+		mine = append(mine, x.seenAt.Addr.Addr())
 	}
 	same := slices.ContainsFunc(outside(n), func(a netip.Addr) bool { return slices.Contains(mine, a) })
 	for _, p := range n.Said.At {

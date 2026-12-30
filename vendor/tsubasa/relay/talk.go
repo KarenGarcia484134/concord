@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"maps"
 	mrand "math/rand/v2"
@@ -249,7 +248,7 @@ func (t *talk) config(first bool) rstream.Config {
 		TailRepair:   !x.cfg.NoTailRepair,
 		StreamWindow: x.cfg.StreamWindow,
 		ConnWindow:   x.cfg.ConnWindow,
-		SendBuffer:   x.cfg.StreamSendBuffer,
+		Room:         x.cfg.StreamRoom,
 		IdleTimeout:  idle,
 		Heard: func() (at time.Time) {
 			if s := t.on.Load(); s != nil {
@@ -486,18 +485,13 @@ func (t *talk) sendAll(path uint8, pkts [][]byte, filler []bool) error {
 	if s.batch != nil {
 		return s.batch(path, t.token, pkts, filler)
 	}
-	room := batchRoom.Get().(*[64][2048]byte)
-	defer batchRoom.Put(room)
-	var first error
-	for i, p := range pkts {
-		w, err := s.link.AppendStream(room[0][:0], path, t.token, p, filler[i], time.Now())
-		if err != nil {
-			first = errors.Join(first, err)
-			continue
-		}
-		s.send(w)
+	b := sealingFor(len(pkts))
+	defer b.done()
+	ws, err := b.seal(s.link, path, t.token, pkts, filler)
+	for _, w := range ws {
+		s.send(w[wrapRoom:])
 	}
-	return first
+	return err
 }
 
 // said takes a stream packet that came from a node on a session with it.
@@ -599,6 +593,6 @@ func (x *Mesh) reserve(t *talk) func(int) time.Time {
 			_, over := on.link.StreamOverhead()
 			n += over
 		}
-		return s.line().take(n)
+		return s.rateLine.take(n, s.cfg.MaxRate)
 	}
 }

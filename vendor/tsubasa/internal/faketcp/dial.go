@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//go:build linux || windows
+//go:build linux || windows || (darwin && !ios)
 
 package faketcp
 
@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// The client side of the fake-TCP wire, over the raw socket of raw_linux.go or
-// raw_windows.go.
+// The client side of the fake-TCP wire, over the raw socket of raw_linux.go,
+// raw_windows.go or raw_darwin.go.
 
 const (
 	recvBufLen = 65535
@@ -87,7 +87,7 @@ func Dial(localIP netip.Addr, localPort uint16, server netip.AddrPort, mtu func(
 	}
 	s.close()
 	if c.ep.refused() {
-		return nil, errors.New("faketcp: nobody listens there for TCP")
+		return nil, errors.New("faketcp: nobody listens there for TCP (the server has to run with -transport auto)")
 	}
 	return nil, errors.New("faketcp: handshake timed out (path may block TCP too)")
 }

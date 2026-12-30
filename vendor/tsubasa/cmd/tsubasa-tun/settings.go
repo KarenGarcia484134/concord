@@ -189,6 +189,10 @@ func (s *settings) handle(mux *http.ServeMux) {
 			anew.Say(w, nil, err)
 			return
 		}
+		if _, afar := relay.AskedBy(r.Context()); afar && len(ask.Args) > 0 && ask.Args[0] == "mesh" && (len(ask.Args) < 2 || ask.Args[1] != "show") {
+			anew.Say(w, nil, errNotByWay)
+			return
+		}
 		runSelf(w, r, s.Self(), s.withOwn(ask.Args))
 	})
 }
@@ -207,6 +211,10 @@ func (s *settings) withOwn(args []string) []string {
 	}
 	return args
 }
+
+// errNotByWay: a machine that sees to this one (Manage) may do with its tsubasa what its owner may there, and
+// is for that not as much in the network as this one is.
+var errNotByWay = errors.New("who is in the network, and as what, is said at a machine that may (admit), and not by way of another")
 
 // runSelf runs this very program with the arguments given, and no other program and no
 // shell, for as long as whoever asked is there. What it says goes as it says it, and at

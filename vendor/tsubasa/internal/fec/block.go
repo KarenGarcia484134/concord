@@ -26,7 +26,7 @@ type Block struct {
 	// What the last repairs were made in, and the next are (Repairs).
 	reps []Repair
 	rows [][]byte
-	buf  []byte
+	room *scratchBuf
 }
 
 // Repair is a repair of a Block as it arrived: the seed of its coefficients
@@ -119,13 +119,13 @@ func (b *Block) Repair(r int) (seed uint32, coded []byte) {
 func (b *Block) Repairs(r0, n int) []Repair {
 	stride := wide(b.e)
 	if n > len(b.reps) {
-		b.reps, b.rows, b.buf = make([]Repair, n), make([][]byte, 2*n), wideBuf(n*stride)
-	} else {
-		clear(b.buf[:n*stride]) // the kernels add to what is there
+		b.Release()
+		b.reps, b.rows, b.room = make([]Repair, n), make([][]byte, 2*n), scratch(forRepairs, n*stride)
 	}
-	reps, buf := b.reps[:n], b.buf
+	reps, buf := b.reps[:n], b.room.b
+	clear(buf[:n*stride]) // the kernels add to what is there
 	dsts, cs := b.rows[:n:n], b.rows[n:2*n]
-	coeffs := scratch(n * b.k)
+	coeffs := scratch(forCoeffs, n*b.k)
 	defer coeffs.release()
 	for i := range reps {
 		seed := RepairSeed(0, r0+i)
@@ -142,12 +142,23 @@ func (b *Block) Repairs(r0, n int) []Repair {
 	return reps
 }
 
-// Together is how many repairs of a Block are best made at once: as many as
-// the kernel adds a source into at once (four cost about what two made one
-// by one do), else one.
-func Together() int {
-	if best != nil && best.group > 0 {
-		return best.group
+// Release lets go of the memory that the last repairs are in: none of them is used any more.
+func (b *Block) Release() {
+	if b != nil && b.room != nil {
+		b.room.release()
+		b.reps, b.room = nil, nil
 	}
-	return 1
+}
+
+// Together is how many repairs of a Block are best made at once, if so many are
+// due: as many as the kernel adds a source into at once (four cost about what two
+// made one by one do), else one; and where it does better with many, a word of them.
+func Together() int {
+	switch {
+	case best == nil || best.group == 0:
+		return 1
+	case best.many > 0:
+		return 64
+	}
+	return best.group
 }

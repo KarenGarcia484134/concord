@@ -989,7 +989,7 @@ func rebuild(have [][]byte, nReps int, repAt func(int) (seed uint32, coded []byt
 		lead = make([]int, 0, m)
 	}
 	k := len(have)
-	work := scratch(m * (k + 2*m))
+	work := scratch(forWork, m*(k+2*m))
 	defer work.release()
 	room := work.b
 	for i := range nReps {
@@ -1036,7 +1036,7 @@ func rebuild(have [][]byte, nReps int, repAt func(int) (seed uint32, coded []byt
 		return false
 	}
 	inverse(inv, basis, a, lead)
-	out := scratch(m * wide(e))
+	out := scratch(forOut, m*wide(e))
 	defer out.release()
 	if best != nil && best.group > 0 {
 		solveWide(have, picked, rows, inv, e, rhs, out.b, b)
@@ -1069,7 +1069,7 @@ func rebuild(have [][]byte, nReps int, repAt func(int) (seed uint32, coded []byt
 func solveWide(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte, b [][]byte) {
 	m := len(picked)
 	stride := wide(e)
-	left := scratch(m * stride)
+	left := scratch(forRest, m*stride)
 	defer left.release()
 	for j, coded := range picked {
 		rhs[j] = left.b[j*stride:][:e:stride]
@@ -1093,7 +1093,7 @@ func solveWide(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte
 			}
 			arrived = append(arrived, p)
 		}
-		pad := scratch(len(arrived) * stride)
+		pad := scratch(forPad, len(arrived)*stride)
 		defer pad.release()
 		addSum(rhs, layOut(pad.b, arrived, e), rows)
 	}
@@ -1142,7 +1142,7 @@ func lengths(src [][]byte, e int) (lens []int, rest bool) {
 // they are: each repair with each of them taken out, then inv applied to what is
 // left.
 func solveEach(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte, b [][]byte) {
-	left := scratch(len(picked) * e)
+	left := scratch(forEach, len(picked)*e)
 	defer left.release()
 	var hdr [symLenHdr]byte
 	for j, coded := range picked {

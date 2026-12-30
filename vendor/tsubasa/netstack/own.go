@@ -404,7 +404,7 @@ func (e *Engine) goes(pkt []byte) bool {
 	}
 	f.mu.Unlock()
 	if answer != nil {
-		e.inject(answer)
+		go e.inject(answer) // what the stack says to that is for whoever has asked this (line.each)
 	}
 	return answer == nil
 }

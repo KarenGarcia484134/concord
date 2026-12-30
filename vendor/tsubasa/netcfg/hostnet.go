@@ -4,7 +4,11 @@ package netcfg
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -78,10 +82,19 @@ type TunDevice interface {
 	Write([]byte) (int, error)
 }
 
-// gatewayMasquerade is a gateway's rule for iptables or ip6tables, -A or -D: the
-// tunnel's network masqueraded out of wan.
-func gatewayMasquerade(verb, subnet, wan string) []string {
-	return []string{"-w", "-t", "nat", verb, "POSTROUTING", "-s", subnet, "-o", wan, "-j", "MASQUERADE", "-m", "comment", "--comment", gatewayIptTag}
+// gatewayMasquerade is a gateway's rules for iptables or ip6tables: the tunnel's network
+// masqueraded out of wan, and what it sends by a port of shut by one from first to last.
+func gatewayMasquerade(subnet, wan string, shut []uint16, first, last int) (rules [][]string) {
+	rule := func(what ...string) {
+		rules = append(rules, append(append([]string{"-w", "-t", "nat", "-A", "POSTROUTING", "-s", subnet, "-o", wan}, what...), "-m", "comment", "--comment", gatewayIptTag))
+	}
+	for _, run := range portRuns(shut, ":") {
+		for _, proto := range []string{"udp", "tcp"} {
+			rule("-p", proto, "--sport", run, "-j", "MASQUERADE", "--to-ports", fmt.Sprintf("%d-%d", first, last))
+		}
+	}
+	rule("-j", "MASQUERADE")
+	return rules
 }
 
 // otherGateways6 is otherGateways for IPv6: `ip6tables -t nat -S`, and nft's
@@ -131,15 +144,21 @@ func otherGateways(iptNat, nftTables string) bool {
 	return false
 }
 
-// gatewayNftRules is the table that masquerades a tunnel's network out of wan, for a host
-// without the iptables command (a current Debian installs only nft).
-func gatewayNftRules(fam, subnet, wan string) string {
+// gatewayNftRules is the table that does the same, for a host without the iptables command (a
+// current Debian installs only nft).
+func gatewayNftRules(fam, subnet, wan string, shut []uint16, first, last int) string {
+	others := ""
+	if len(shut) > 0 {
+		for _, proto := range []string{"udp", "tcp"} {
+			others += fmt.Sprintf("\t\tFAM saddr SUBNET oifname \"WAN\" %s sport { %s } masquerade to :%d-%d\n", proto, strings.Join(portRuns(shut, "-"), ", "), first, last)
+		}
+	}
 	return strings.NewReplacer("FAM", fam, "TABLE", gatewayNftTable(subnet), "SUBNET", subnet, "WAN", wan).Replace(`table FAM TABLE
 delete table FAM TABLE
 table FAM TABLE {
 	chain postrouting {
 		type nat hook postrouting priority 100;
-		FAM saddr SUBNET oifname "WAN" masquerade
+` + others + `		FAM saddr SUBNET oifname "WAN" masquerade
 	}
 }
 `)
@@ -218,34 +237,67 @@ func windowsLetInArgs(own netip.Addr, from []netip.Prefix) []string {
 // are taken out again.
 const lanTag = "yamabiko-lan"
 
-// lanGatewayRules are the iptables invocations (each with -A or -I: swap in
-// -D to undo) that make this machine a gateway into the tunnel for the
-// devices of lans: what they send is forwarded and masqueraded out of the
+// lanGatewayTable is the nft table that makes this machine a gateway into the
+// tunnel for the devices of lans: what they send is masqueraded out of the
 // tunnel or, for addresses outside it, the WAN interface; their DNS, to
 // whatever server, goes to dns through the tunnel, where the names desk
-// reads it; and TCP into the tunnel has its MSS clamped to the path. (That the
-// host's firewall forwards it is openFor's.)
-func lanGatewayRules(lans []string, tun, wan string, dns netip.Addr) [][]string {
+// reads it, but for what they ask this machine, where it has a resolver that
+// asks that way itself (asked); and TCP into the tunnel has its MSS clamped to
+// the path. (That the host's firewall forwards it is openFor's.)
+func lanGatewayTable(table string, lans []string, tun, wan string, dns netip.Addr, asked bool) string {
+	here := ""
+	if asked {
+		here = "\t\tfib daddr type local return\n"
+	}
+	return strings.NewReplacer("TABLE", table, "HERE", here, "LANS", strings.Join(lans, ", "), "TUN", tun, "WAN", wan, "DNS", dns.String()).Replace(`table ip TABLE
+delete table ip TABLE
+table ip TABLE {
+	chain asks {
+		type nat hook prerouting priority -105; policy accept;
+HERE		ip saddr { LANS } meta l4proto { tcp, udp } th dport 53 dnat to DNS
+	}
+	chain goes {
+		type nat hook postrouting priority 100; policy accept;
+		ip saddr { LANS } oifname { "TUN", "WAN" } masquerade
+	}
+	chain fits {
+		type filter hook forward priority -150; policy accept;
+		oifname "TUN" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+	}
+}
+`)
+}
+
+// lanGatewayRules are the iptables invocations (keepIptables) that do the same
+// where there is no nft.
+func lanGatewayRules(lans []string, tun, wan string, dns netip.Addr, asked bool) [][]string {
 	c := []string{"-m", "comment", "--comment", lanTag}
+	elsewhere := c
+	if asked {
+		elsewhere = append([]string{"-m", "addrtype", "!", "--dst-type", "LOCAL"}, c...)
+	}
 	var r [][]string
 	for _, lan := range lans {
 		r = append(r,
-			append([]string{"-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", tun, "-j", "MASQUERADE"}, c...),
-			append([]string{"-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", wan, "-j", "MASQUERADE"}, c...),
-			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, c...),
-			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, c...),
+			append([]string{"-w", "-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", tun, "-j", "MASQUERADE"}, c...),
+			append([]string{"-w", "-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", wan, "-j", "MASQUERADE"}, c...),
+			append([]string{"-w", "-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, elsewhere...),
+			append([]string{"-w", "-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, elsewhere...),
 		)
 	}
-	r = append(r, append([]string{"-t", "mangle", "-A", "FORWARD", "-o", tun, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"}, c...))
+	r = append(r, append([]string{"-w", "-t", "mangle", "-A", "FORWARD", "-o", tun, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"}, c...))
 	return r
 }
 
 // lanForwarded are the openings for the networks of a LAN gateway: what their devices
-// send, the answers, and what openNAT lets in.
-func lanForwarded(lans []string) (list []opening) {
+// send out by one of outs, the answers, and what openNAT lets in. Whether one of the networks reaches
+// another, the guests' the rest of the house, is for the host's firewall to say.
+func lanForwarded(lans []string, outs ...string) (list []opening) {
 	for _, lan := range lans {
+		for _, out := range outs {
+			list = append(list, opening{hook: "forward", fam: "ip", ipt: []string{"-s", lan, "-o", out}, nft: "ip saddr " + lan + " oifname " + strconv.Quote(out), tag: lanTag})
+		}
 		list = append(list,
-			opening{hook: "forward", fam: "ip", ipt: []string{"-s", lan}, nft: "ip saddr " + lan, tag: lanTag},
 			opening{hook: "forward", fam: "ip", ipt: []string{"-d", lan, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"},
 				nft: "ip daddr " + lan + " ct state established,related", tag: lanTag},
 			opening{hook: "forward", fam: "ip", ipt: []string{"-d", lan, "-m", "conntrack", "--ctstate", "DNAT"}, nft: "ip daddr " + lan + " ct status dnat", tag: lanTag})
@@ -253,12 +305,12 @@ func lanForwarded(lans []string) (list []opening) {
 	return list
 }
 
-// undoRule is an iptables invocation with its -A or -I made a -D.
-func undoRule(r []string) []string {
+// ruleAs is an iptables invocation with its -A or -I made another: -D, or -C.
+func ruleAs(verb string, r []string) []string {
 	d := append([]string(nil), r...)
 	for i := range d {
 		if d[i] == "-A" || d[i] == "-I" {
-			d[i] = "-D"
+			d[i] = verb
 			break
 		}
 	}
@@ -267,21 +319,61 @@ func undoRule(r []string) []string {
 
 // LANGatewayNets picks the networks a LAN gateway serves: those given, or
 // else the private IPv4 networks this machine is on but for the tunnel's own.
-func LANGatewayNets(given []netip.Prefix, onLink []netip.Prefix, tunSubnet netip.Prefix) []string {
+// wan is the interface it goes out by.
+func LANGatewayNets(given []netip.Prefix, tunSubnet netip.Prefix, wan string) []string {
+	return lanNets(given, netsHere(), wan, tunSubnet)
+}
+
+func lanNets(given []netip.Prefix, here []netHere, wan string, tunSubnet netip.Prefix) (out []string) {
 	src := given
 	if len(src) == 0 {
-		src = onLink
-	}
-	var out []string
-	for _, p := range src {
-		p = p.Masked()
-		if !p.Addr().Is4() || (tunSubnet.IsValid() && p.Overlaps(tunSubnet)) {
-			continue
+		// A machine that stands between two networks serves the one that it does not go out by.
+		between := slices.ContainsFunc(here, func(n netHere) bool { return n.wired && n.iface != wan && n.on.Addr().IsPrivate() })
+		for _, n := range here {
+			if n.on.Addr().IsPrivate() && !(between && n.iface == wan) { // a public network on a link is other people's
+				src = append(src, n.on)
+			}
 		}
-		if len(given) == 0 && !p.Addr().IsPrivate() {
-			continue // a public network on a link is other people's
+	}
+	for i, p := range src {
+		p = p.Masked()
+		if !p.Addr().Is4() || (tunSubnet.IsValid() && p.Overlaps(tunSubnet)) ||
+			slices.ContainsFunc(src[:i], func(q netip.Prefix) bool { return q.Masked() == p }) ||
+			slices.ContainsFunc(src, func(q netip.Prefix) bool { return q.Bits() < p.Bits() && q.Contains(p.Addr()) }) { // nft has no set of both
+			continue
 		}
 		out = append(out, p.String())
 	}
 	return out
+}
+
+// A netHere is a network that this machine is on, and by which interface; it is wired if that has a
+// card, as one to containers or to virtual machines alone has not.
+type netHere struct {
+	on    netip.Prefix
+	iface string
+	wired bool
+}
+
+func netsHere() (all []netHere) {
+	ifaces, _ := net.Interfaces()
+	for _, i := range ifaces {
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			if p, err := netip.ParsePrefix(a.String()); err == nil && p.Addr().Is4() && i.Flags&net.FlagLoopback == 0 {
+				all = append(all, netHere{p, i.Name, wired(i.Name)})
+			}
+		}
+	}
+	return all
+}
+
+// wired is whether Linux has a card for an interface: its own, or one of those it is made of, as a bridge is.
+func wired(name string) bool {
+	at := "/sys/class/net/" + name
+	if _, err := os.Stat(at + "/device"); err == nil {
+		return true
+	}
+	under, _ := filepath.Glob(at + "/lower_*")
+	return slices.ContainsFunc(under, func(l string) bool { return wired(strings.TrimPrefix(filepath.Base(l), "lower_")) })
 }

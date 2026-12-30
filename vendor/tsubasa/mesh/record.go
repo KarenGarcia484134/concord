@@ -26,6 +26,8 @@ type Place struct {
 	Addr netip.AddrPort
 	Seen bool // as others see it come, through its router: it can be sent to once it has sent there
 	Near bool // on the network behind that router
+	// Moves: that router shows it at another port to each that it sends to, of which this is one. The address is right.
+	Moves bool
 }
 
 // Link is a neighbour as a node finds it, on the way to it where the two ways

@@ -14,8 +14,8 @@ import (
 // that is of no connection, a ping, the system sends on as a gateway does (SetupGateway),
 // on Linux; the rest this program opens itself. It is called again whenever the networks
 // are others, and with none at the end. had are the networks that a run before this one
-// left its routes for, with the adapter.
-func InsideNets(dev string, own netip.Addr, had []netip.Prefix) func(nets []netip.Prefix, exit bool) error {
+// left its routes for, with the adapter. ports are this program's, by which none of theirs goes out.
+func InsideNets(dev string, own netip.Addr, had []netip.Prefix, ports []uint16) func(nets []netip.Prefix, exit bool) error {
 	var routes *RangeRoutes
 	var out []string // whose way out there is, and what undoes it
 	undo := func() {}
@@ -43,7 +43,7 @@ func InsideNets(dev string, own netip.Addr, had []netip.Prefix) func(nets []neti
 		if slices.Sort(nodes); !slices.Equal(nodes, out) {
 			undo()
 			var oerr error
-			if undo, oerr = nodesOut(dev, nodes); oerr != nil {
+			if undo, oerr = nodesOut(dev, nodes, ports); oerr != nil {
 				undo, nodes, err = func() {}, nil, errors.Join(err, oerr) // for the next time to try
 			}
 			out = nodes

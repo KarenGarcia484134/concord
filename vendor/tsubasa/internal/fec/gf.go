@@ -18,7 +18,10 @@ package fec
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"unsafe"
+
+	"github.com/AFK-in-RL/tsubasa/memory"
 )
 
 // The field's tables. They are initialised as variables, not in an init
@@ -109,6 +112,10 @@ func addSum(dsts, srcs, coeffs [][]byte) {
 // as the symbol layOut would make of it, and the rest passed over (n is then
 // wide(l+symLenHdr), and the coefficients are of every source).
 func sumBy(dsts, srcs, coeffs [][]byte, n, l int) {
+	if best.many > 0 && len(dsts) >= best.many {
+		sumMany(dsts, srcs, coeffs, n, l)
+		return
+	}
 	var group [4][]byte
 	for len(dsts) > 0 {
 		r := 1
@@ -128,27 +135,63 @@ func sumBy(dsts, srcs, coeffs [][]byte, n, l int) {
 // wide is n rounded up to whole runs of 64 bytes.
 func wide(n int) int { return (n + 63) &^ 63 }
 
-// scratchPool keeps the room rebuilding lays the arrived sources out in.
-var scratchPool sync.Pool
+// scratchPool keeps the room rebuilding lays the arrived sources out in, and scratchKept where memory is short: the
+// collector runs tens of times a second there and empties a Pool each time, and that room, made anew, was half of what
+// it had to collect.
+var (
+	scratchPool sync.Pool
+	scratchKept [rooms]atomic.Pointer[scratchBuf]
+)
+
+// room is what a piece of it is for: how much each takes hardly changes.
+type room int
+
+const (
+	forCoeffs room = iota
+	forWork
+	forOut
+	forRest
+	forPad
+	forEach
+	forRepairs
+	rooms
+)
 
 type scratchBuf struct {
+	of  room
 	raw []byte
 	b   []byte // n bytes of raw, the first at a multiple of 64
 }
 
 // scratch is n bytes of room, as wideBuf gives, kept for the next taker
 // once released.
-func scratch(n int) *scratchBuf {
-	sb, _ := scratchPool.Get().(*scratchBuf)
+func scratch(of room, n int) *scratchBuf {
+	sb := scratchKept[of].Swap(nil)
+	if sb == nil {
+		sb, _ = scratchPool.Get().(*scratchBuf)
+	}
 	if sb == nil || cap(sb.raw) < n+63 {
 		sb = &scratchBuf{raw: make([]byte, n+63)}
 	}
 	off := int(-uintptr(unsafe.Pointer(unsafe.SliceData(sb.raw))) & 63)
-	sb.b = sb.raw[off : off+n]
+	sb.b, sb.of = sb.raw[off:off+n], of
 	return sb
 }
 
-func (sb *scratchBuf) release() { scratchPool.Put(sb) }
+var short = sync.OnceValue(memory.Short)
+
+func (sb *scratchBuf) release() {
+	if !short() || !scratchKept[sb.of].CompareAndSwap(nil, sb) {
+		scratchPool.Put(sb)
+	}
+}
+
+// Rest lets go of what is kept for the next rebuilding: there was none for a while.
+func Rest() {
+	for i := range scratchKept {
+		scratchKept[i].Store(nil)
+	}
+}
 
 // wideBuf is n bytes with room for whole runs of 64 after them, the first at
 // an address that is a multiple of 64.

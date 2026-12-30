@@ -9,6 +9,8 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,8 +50,11 @@ type classed struct {
 	bare    bool
 }
 
-// datagram is a bare packet as a datagram: for a hop that takes none bare.
+// datagram is c as a datagram: for a hop that takes none bare.
 func (c classed) datagram() []byte {
+	if !c.bare {
+		return c.b
+	}
 	d := make([]byte, carryHdr+len(c.b))
 	binary.BigEndian.PutUint16(d, uint16(c.channel))
 	copy(d[carryHdr:], c.b)
@@ -58,28 +63,36 @@ func (c classed) datagram() []byte {
 
 // carriedPacket is a copy of b for channel: bare, or as a datagram.
 func carriedPacket(b []byte, channel uint32, bare bool) classed {
-	c := classed{b: b, channel: channel}
+	c := classed{b: b, channel: channel, bare: true}
 	if !bare {
 		return classed{b: c.datagram()}
 	}
-	c.b, c.bare = append([]byte(nil), b...), true
+	c.b = append([]byte(nil), b...)
 	return c
 }
 
-// encodeBare seals a bare packet for a link whose two ends take them, when it
-// fits one datagram there.
-func encodeBare(l *link.Link, c classed) ([]byte, bool) {
-	if !l.Has(crypto.CapCarry) {
-		return nil, false
+// burst seals c and what else of q is to go bare behind it for l, whose two ends take that: a burst of most beats
+// at the most, as far as b has room, size bytes in all. next is what came behind its eop, if anything did: one that
+// does not fit a datagram there comes back as one that is not bare.
+func (b *sealing) burst(l *link.Link, c classed, q chan classed, most int) (ws [][]byte, size int, next classed, has bool) {
+	ws = b.ws[:0]
+	path, now := l.PathOnward(), time.Now()
+	for has = true; has && c.bare && len(ws) < min(most, len(b.room)); c, has = moreClassed(q) {
+		w, err := l.AppendStream(b.beat(len(ws)), path, c.channel, c.b, false, now)
+		if err != nil {
+			return ws, size, classed{b: c.datagram()}, true
+		}
+		ws, size = append(ws, w), size+len(c.b)
 	}
-	w, err := l.EncodeStream(c.channel, c.b, false)
-	return w, err == nil
+	return ws, size, c, has
 }
 
 // barePort is the application of a client that carries for others: it says
-// which of what it sends goes bare, and takes what came bare.
+// which of what it sends goes bare, and takes what came bare. outs is where
+// nextOut has it from.
 type barePort interface {
 	nextOut() (classed, error)
+	outs() chan classed
 	bareIn(channel uint32, pkt []byte)
 }
 
@@ -87,6 +100,7 @@ type barePort interface {
 type bareUpstream interface {
 	bareUp(channel uint32, pkt []byte)
 	nextBack() (classed, error)
+	backs() chan classed
 }
 
 // bareWire is a client's wire that is a chain's channel, and bareWriter a
@@ -102,10 +116,8 @@ type bareWriter interface {
 // takeClassed is the next of q, or nothing when it is woken (errUpTimeout) or
 // done.
 func takeClassed(q chan classed, wake, done <-chan struct{}) (classed, error) {
-	select {
-	case c := <-q:
+	if c, ok := moreClassed(q); ok {
 		return c, nil
-	default:
 	}
 	select {
 	case c := <-q:
@@ -117,15 +129,22 @@ func takeClassed(q chan classed, wake, done <-chan struct{}) (classed, error) {
 	}
 }
 
+// moreClassed is the next of q, if there is one.
+func moreClassed(q chan classed) (c classed, ok bool) {
+	select {
+	case c = <-q:
+		return c, true
+	default:
+		return c, false
+	}
+}
+
 // asDatagram is c as an application that knows no classes reads it.
 func asDatagram(c classed, err error) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.bare {
-		return c.datagram(), nil
-	}
-	return c.b, nil
+	return c.datagram(), nil
 }
 
 // shed counts what the queues below had no room for.
@@ -136,6 +155,9 @@ var shed eventLog
 func offer[T any](q chan<- T, v T, way string) {
 	select {
 	case q <- v:
+		if n := len(q); n > 0 && n%togetherMost == 0 {
+			runtime.Gosched() // almost_full, and well before it is: on one processor a loop that always finds more to read lets nobody else have a turn
+		}
 	default:
 		if n, due := shed.count(time.Now()); due {
 			log.Printf("relay: dropped %d carried packet(s), the latest %s: %d were waiting already", n, way, cap(q))
@@ -173,6 +195,8 @@ func NewCarryPort() *CarryPort {
 func (p *CarryPort) ReadPacket() ([]byte, error) { return asDatagram(p.nextOut()) }
 
 func (p *CarryPort) nextOut() (classed, error) { return takeClassed(p.out, p.wake, p.closed) }
+
+func (p *CarryPort) outs() chan classed { return p.out }
 
 // WakeRead ends the wait of a ReadPacket under way, or of the next.
 func (p *CarryPort) WakeRead() {
@@ -301,7 +325,7 @@ func NewCarriedClient(app PacketIO, port *CarryPort, cfg Config, keepalive time.
 	cfg = carriedConfig(cfg)
 	cfg.carry = port
 	cfg.wayOutOf = func(*net.UDPAddr) (net.IP, int, error) { return carriedFar.IP, 0, nil } // the chain's client watches the way out
-	return &Client{app: app, servers: []*net.UDPAddr{carriedFar}, cfg: cfg, keepalive: keepalive, silence: make(chan *link.Link, 1)}
+	return newClient(app, []*net.UDPAddr{carriedFar}, cfg, keepalive)
 }
 
 // NewCarriedClientVia is NewCarriedClient with a chain of its own: relays are
@@ -310,7 +334,7 @@ func NewCarriedClient(app PacketIO, port *CarryPort, cfg Config, keepalive time.
 func NewCarriedClientVia(app PacketIO, relays []*net.UDPAddr, hop, cfg Config, keepalive time.Duration) *Client {
 	port := NewCarryPort()
 	c := NewCarriedClient(app, port, cfg, keepalive)
-	hop.OnSession = nil // the session with the relay is not the one streams are of
+	hop.OnSession, hop.Inner = nil, nil // the session with the relay is not the one streams are of, nor whose the inner addresses are
 	c.chain = NewPacketClient(port, relays, hop, keepalive)
 	return c
 }
@@ -327,8 +351,13 @@ func carriedConfig(cfg Config) Config {
 	cfg.Calibrate, cfg.CC = false, false
 	cfg.Obfs, cfg.ObfsPrefix, cfg.Look, cfg.LookName, cfg.LookTarget = false, "", "", "", ""
 	cfg.Transport, cfg.Paths, cfg.Hop, cfg.Autotune = "", 1, 0, 0
-	cfg.Control, cfg.Mesh = nil, nil
+	cfg.Control, cfg.Mesh, cfg.Peers = nil, nil, staying(cfg.Peers)
 	return cfg
+}
+
+// staying is those of a server's clients that are its own, and go on to no other (Peer.To).
+func staying(clients []Peer) []Peer {
+	return slices.DeleteFunc(slices.Clone(clients), func(p Peer) bool { return p.To != "" })
 }
 
 // NewCarrier is the server of a chain's last hop where what the chain carries
@@ -377,7 +406,7 @@ func alsoCarried(ctx context.Context, hub *tunHub, cfg Config) {
 		return
 	}
 	hop := cfg
-	hop.PSK, hop.Peers, hop.Streams, hop.Transport, hop.Mesh = cfg.Carried.PSK, nil, false, "udp", nil
+	hop.PSK, hop.Peers, hop.Streams, hop.Transport, hop.Look, hop.Mesh = cfg.Carried.PSK, nil, false, "udp", "", nil
 	carrier, wire := NewCarrier(cfg.Carried.Conn, hop)
 	inner := carriedConfig(cfg)
 	inner.MaxWire, _ = CarriedSizes(cfg.MaxWire)
@@ -520,6 +549,8 @@ func (c *carrier) deliver(channel uint32, pkt []byte) {
 func (c *carrier) ReadApp() ([]byte, error) { return asDatagram(c.nextBack()) }
 
 func (c *carrier) nextBack() (classed, error) { return takeClassed(c.back, nil, c.closed) }
+
+func (c *carrier) backs() chan classed { return c.back }
 
 func (c *carrier) Close() error {
 	c.once.Do(func() {

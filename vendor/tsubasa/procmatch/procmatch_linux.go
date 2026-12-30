@@ -7,22 +7,20 @@ package procmatch
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
 )
 
 type linuxMatcher struct {
-	mu    sync.RWMutex
-	flows []Flow
-	byKey map[uint32][]int
-	gate  refreshGate // bounds re-reads on a miss
+	only []string // the programs it is of; none: every one
 }
+
+// A socket at every IPv6 address takes IPv4 as well.
+const bothFamilies = true
+
+var programOf func(pid uint32) Process // the table has them whole
 
 // Supported reports whether this system has a way to tell which process a
 // connection belongs to.
@@ -39,10 +37,19 @@ func SeesOthers() bool {
 	return has(unix.CAP_SYS_PTRACE) && (has(unix.CAP_DAC_READ_SEARCH) || has(unix.CAP_DAC_OVERRIDE))
 }
 
-// New returns a Linux matcher backed by /proc socket and process tables.
-func New() Matcher { return &linuxMatcher{byKey: make(map[uint32][]int)} }
+// New returns a Linux matcher backed by /proc socket and process tables. What each process has open
+// is most of what there is to read, and is read of the programs in only alone where there are any.
+func New(only ...string) Matcher { return &linuxMatcher{only: only} }
 
-func (m *linuxMatcher) Refresh() error {
+// theAsker is asked for single connections; nil where the kernel does not answer that.
+var theAsker = sync.OnceValue(newAsker)
+
+func (m *linuxMatcher) Read(of ...End) (*Table, error) {
+	if len(of) > 0 {
+		if a := theAsker(); a != nil {
+			return a.table(of, m.only), nil
+		}
+	}
 	var sockets []procSocket
 	var readErrs []error
 	readAny := false
@@ -65,108 +72,38 @@ func (m *linuxMatcher) Refresh() error {
 	}
 	if !readAny {
 		if err := errors.Join(readErrs...); err != nil {
-			return err
+			return nil, err
 		}
-		return fmt.Errorf("no /proc socket tables found")
+		return nil, fmt.Errorf("no /proc socket tables found")
 	}
-	owners := procSocketOwners(sockets)
+	owners := procSocketOwners(sockets, m.only)
 	flows := make([]Flow, 0, len(sockets))
-	byKey := make(map[uint32][]int, len(sockets))
 	for _, socket := range sockets {
-		flow := Flow{
+		flows = append(flows, Flow{
 			Proto: socket.proto, LocalIP: socket.local.Addr(), LocalPort: socket.local.Port(),
 			RemoteIP: socket.remote.Addr(), RemotePort: socket.remote.Port(),
 			Opening:   socket.proto == TCP && socket.state == "02", // TCP_SYN_SENT
 			Listening: socket.proto == TCP && socket.state == "0A",
-			Process:   owners[socket.inode],
-		}
-		idx := len(flows)
-		flows = append(flows, flow)
-		byKey[key(flow.Proto, flow.LocalPort)] = append(byKey[key(flow.Proto, flow.LocalPort)], idx)
+			Process:   owners[uint32(socket.inode)],
+		})
 	}
-	m.mu.Lock()
-	m.flows, m.byKey = flows, byKey
-	m.mu.Unlock()
-	return nil
+	return NewTable(flows), nil
 }
 
-func (m *linuxMatcher) Lookup(localIP netip.Addr, localPort uint16, proto Proto) (Process, bool) {
-	if p, ok := m.lookupOnce(localIP, localPort, proto); ok {
-		return p, true
-	}
-	if !m.gate.refresh(m.Refresh) { // not yet due: see refreshGate
-		return Process{}, false
-	}
-	return m.lookupOnce(localIP, localPort, proto)
-}
-
-func (m *linuxMatcher) missGate() *refreshGate { return &m.gate }
-
-func (m *linuxMatcher) lookupOnce(localIP netip.Addr, localPort uint16, proto Proto) (Process, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	indices := m.byKey[key(proto, localPort)]
-	var fallback *Flow
-	for _, idx := range indices {
-		flow := &m.flows[idx]
-		if flow.Process.PID == 0 {
-			continue
-		}
-		if flow.LocalIP == localIP {
-			return flow.Process, true
-		}
-		if flow.LocalIP.IsUnspecified() {
-			fallback = flow
-		}
-	}
-	if fallback != nil {
-		return fallback.Process, true
-	}
-	return Process{}, false
-}
-
-func (m *linuxMatcher) All() []Flow {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return append([]Flow(nil), m.flows...)
-}
-
-func procSocketOwners(sockets []procSocket) map[uint64]Process {
-	wanted := make(map[uint64]bool, len(sockets))
+// procSocketOwners says whose the sockets are, of the programs in only alone if there are any.
+func procSocketOwners(sockets []procSocket, only []string) map[uint32]Process {
+	want, owners := make(map[uint32]bool, len(sockets)), make(map[uint32]Process, len(sockets))
 	for _, socket := range sockets {
-		wanted[socket.inode] = true
+		want[uint32(socket.inode)] = true
 	}
-	owners := make(map[uint64]Process)
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return owners
-	}
-	for _, entry := range entries {
-		pid64, err := strconv.ParseUint(entry.Name(), 10, 32)
-		if err != nil || !entry.IsDir() {
+	for _, pid := range processes() {
+		p := processOf(uint32(pid))
+		if !isOf(p, only) {
 			continue
 		}
-		pid := uint32(pid64)
-		fds, err := os.ReadDir(filepath.Join("/proc", entry.Name(), "fd"))
-		if err != nil {
-			continue
-		}
-		proc := Process{PID: pid}
-		if exe, err := os.Readlink(filepath.Join("/proc", entry.Name(), "exe")); err == nil {
-			exe = strings.TrimSuffix(exe, " (deleted)")
-			proc.Exe, proc.Name = exe, baseName(exe)
-		}
-		for _, fd := range fds {
-			target, err := os.Readlink(filepath.Join("/proc", entry.Name(), "fd", fd.Name()))
-			if err != nil || !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
-				continue
-			}
-			inode, err := strconv.ParseUint(target[len("socket:["):len(target)-1], 10, 64)
-			if err != nil || !wanted[inode] {
-				continue
-			}
+		for _, inode := range openedBy(pid, want) {
 			if _, exists := owners[inode]; !exists {
-				owners[inode] = proc
+				owners[inode] = p
 			}
 		}
 	}

@@ -4,11 +4,9 @@ package relay
 
 import (
 	"math"
-	"runtime"
-	"runtime/debug"
-	"runtime/metrics"
-	"sync/atomic"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/memory"
 )
 
 // keepRoom gives up, after each collection of garbage until stop, sessions that are at rest,
@@ -18,36 +16,23 @@ import (
 // Where there is room the client is waited for (keptFor): it may be back, and what it
 // had under way goes on, 40 MB of a download on a path of 240 ms.
 func (s *Server) keepRoom() (stop func()) {
-	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+	if memory.Limit() == math.MaxInt64 {
 		return func() {}
 	}
-	var over atomic.Bool
-	var next func()
-	next = func() {
-		runtime.SetFinalizer(&struct{ _ *int }{}, func(any) {
-			if !over.Load() {
-				s.makeRoom()
-				next()
-			}
-		})
-	}
-	next()
-	return func() { over.Store(true) }
+	return memory.EachCollection(s.makeRoom)
 }
 
 func (s *Server) makeRoom() {
-	used := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
-	metrics.Read(used)
-	almostFull := uint64(debug.SetMemoryLimit(-1)) / 2
-	if used[0].Value.Uint64() <= almostFull {
+	used, almostFull := memory.Live(), uint64(memory.Limit())/2
+	if used <= almostFull {
 		return
 	}
 	if s.forgetResting() > 0 {
-		s.cfg.logf("memory was short (%d MB in use)", used[0].Value.Uint64()>>20)
+		s.cfg.logf("memory was short (%d MB in use)", used>>20)
 		return
 	}
 	if st := s.longestGone(); st != nil {
-		s.cfg.logf("memory is short (%d MB in use): the streams of session %d, whose client answers nothing, are given up", used[0].Value.Uint64()>>20, st.cur.Load().link.ID())
+		s.cfg.logf("memory is short (%d MB in use): the streams of session %d, whose client answers nothing, are given up", used>>20, st.cur.Load().link.ID())
 		st.conn.Close()
 	}
 }

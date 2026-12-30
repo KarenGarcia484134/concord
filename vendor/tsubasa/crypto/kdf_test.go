@@ -31,7 +31,7 @@ func TestDerivePSKMatchesAnotherArgon2id(t *testing.T) {
 // Several passwords have each their own key, and the process its memory limit
 // back, however many derive at once.
 func TestDerivePSKsLeavesTheLimit(t *testing.T) {
-	const own = 1 << 40
+	const own = int64(1 << 40)
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(own))
 	want := DerivePSK("x")
 	var wg sync.WaitGroup

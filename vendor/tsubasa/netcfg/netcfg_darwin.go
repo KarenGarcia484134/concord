@@ -31,7 +31,7 @@ func SetupTun(name, addr string, mtu int) error {
 	if err := validateInterfaceName(name); err != nil {
 		return err
 	}
-	if err := validateMTU(mtu); err != nil {
+	if err := ValidateMTU(mtu); err != nil {
 		return err
 	}
 	addr, v6, err := tunAddrs4(addr)
@@ -71,7 +71,7 @@ func SetupTun(name, addr string, mtu int) error {
 }
 
 // SetupGateway is not macOS's.
-func SetupGateway(string, TunDevice) (func(), error) {
+func SetupGateway(string, TunDevice, []uint16) (func(), error) {
 	return nil, errors.New("netcfg: -gateway runs on Linux and FreeBSD")
 }
 

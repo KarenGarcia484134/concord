@@ -51,6 +51,7 @@ type lane struct {
 	limited         bool      // less to send than fills the path, as the account was last told (Offer)
 	heldAt          time.Time // when the pacing last held back what there was to send; zero once sending again
 	nextSend        time.Time
+	spoken          int // bytes of reports that have gone by themselves since the last packet the pacing counted
 
 	wentAt time.Time // when something last went by it
 	runAt  time.Time // and when the first did since a pause of a round trip, with no more than a few packets unheard of
@@ -277,7 +278,7 @@ func (c *Conn) idle(first *lane, size int, now time.Time) {
 		if c.lane == first || c.pv.InFlight == 0 {
 			return
 		}
-		if c.pv.InFlight+size > c.pv.Window {
+		if c.lane.full(size, 1) {
 			c.quiet(now, true)
 		} else if !c.gets(c.lane, first, size, now) {
 			c.path.Dry() // it might carry more, and is not asked to
@@ -286,6 +287,15 @@ func (c *Conn) idle(first *lane, size int, now time.Time) {
 		}
 	})
 	c.lane = first
+}
+
+// spent says that the path's flow takes no more, and another is to come (cc.View.Scarce).
+func (l *lane) spent() bool { return l.pv.Scarce && l.pv.Left <= 0 }
+
+// full says that size bytes more are not to go on the path now: its flow is spent, or so many of its windows are on their
+// way.
+func (l *lane) full(size, windows int) bool {
+	return l.spent() || l.pv.InFlight+size > windows*l.pv.Window
 }
 
 // rate is what the path carries, in bytes per second, for all that is known: what it
@@ -316,11 +326,11 @@ func (l *lane) bring(size, windows int, now time.Time) time.Duration {
 
 // brings is bring, given word.
 func (l *lane) brings(size, windows int, now time.Time, word, late time.Duration) time.Duration {
-	if l.doubt {
+	if l.doubt || l.spent() {
 		return time.Hour
 	}
 	wait := max(l.nextSend.Sub(now), l.pv.Out-l.pv.OutLeast, late)
-	if l.pv.InFlight+size > windows*l.pv.Window {
+	if l.full(size, windows) {
 		wait = max(wait, word)
 	}
 	return wait + l.takes(size) + l.pv.OutLeast + time.Duration(l.pv.OwnLoss*float64(l.pv.SRTT))
@@ -445,7 +455,7 @@ func (c *Conn) choose(size int, now time.Time) {
 	if best != nil && !best.here {
 		best = nil
 	}
-	if best != nil && !best.doubt && all <= best.pv.First {
+	if best != nil && !best.doubt && !best.spent() && all <= best.pv.First {
 		return // any path takes that at once
 	}
 	bring := func(l *lane) time.Duration {
@@ -510,7 +520,7 @@ func (c *Conn) first(size int, now time.Time) (l *lane, waiting uint64) {
 	n, windows := int(left), c.windows()
 	l, soonest := c.main, c.main.bring(size, windows, now)+c.main.done(n)
 	for _, o := range c.lanes {
-		if o == c.main || !o.here || o.pv.InFlight+n+size > windows*o.pv.Window {
+		if o == c.main || !o.here || o.full(n+size, windows) {
 			continue
 		}
 		if t := o.surely(size, windows, now) + o.takes(n) + (o.pv.RTTVar+c.main.pv.RTTVar)/2; t < soonest {
@@ -567,7 +577,7 @@ func (c *Conn) another(first *lane, size int, now time.Time) *lane {
 	var best *lane
 	var soonest time.Duration
 	for _, l := range c.lanes {
-		if !c.gets(l, first, size, now) || l.pv.InFlight+size > l.pv.Window {
+		if !c.gets(l, first, size, now) || l.full(size, 1) {
 			continue
 		}
 		if l.nextSend.Sub(now) > 2*pacingQuantum {

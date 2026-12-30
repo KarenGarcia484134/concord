@@ -44,11 +44,11 @@ func (lk *serverLook) visit(known context.Context, from netip.AddrPort, give fak
 	default:
 		return
 	}
-	r := lk.siteFor("", from.Addr())
-	if r == nil {
+	at := lk.siteFor("", from.Addr())
+	if !at.IsValid() {
 		return // no site that anybody could know of
 	}
-	site, err := r.dial(lk.ctx)
+	site, err := dialSite(lk.ctx, at)
 	if err != nil {
 		<-known.Done()
 	} else {
@@ -70,9 +70,9 @@ func (lk *serverLook) visit(known context.Context, from netip.AddrPort, give fak
 	defer context.AfterFunc(lk.ctx, func() { _ = c.Close() })()
 	if err == nil && shown && lk.several() {
 		said, name := opening(c)
-		if other := lk.siteFor(name, from.Addr()); other != nil && other != r {
+		if other := lk.siteFor(name, from.Addr()); other.IsValid() && other != at {
 			_ = site.Close()
-			if site, err = other.dial(lk.ctx); err == nil {
+			if site, err = dialSite(lk.ctx, other); err == nil {
 				defer context.AfterFunc(lk.ctx, func() { _ = site.Close() })()
 			}
 		}
@@ -102,9 +102,8 @@ func opening(c net.Conn) (said []byte, name string) {
 	return said[:5+n], mimic.NameAsked(said[:5+n])
 }
 
-// dial makes a connection to the site.
-func (r *siteRelay) dial(ctx context.Context) (*net.TCPConn, error) {
-	c, err := (&net.Dialer{Timeout: lookSiteDial}).DialContext(ctx, "tcp", r.target.String())
+func dialSite(ctx context.Context, at netip.AddrPort) (*net.TCPConn, error) {
+	c, err := (&net.Dialer{Timeout: lookSiteDial}).DialContext(ctx, "tcp", at.String())
 	if err != nil {
 		return nil, err
 	}
@@ -112,19 +111,19 @@ func (r *siteRelay) dial(ctx context.Context) (*net.TCPConn, error) {
 }
 
 // siteFor is the site that a stranger at from is carried to who asks for the one called name: that one, if a client of the
-// server's asks for it too; or else, as a host answers who asks it for a name it does not have, the eldest. It is nil where
+// server's asks for it too; or else, as a host answers who asks it for a name it does not have, the eldest. It is none where
 // it is not known, and for the site itself: its name is this server's, and what went there came back.
-func (lk *serverLook) siteFor(name string, from netip.Addr) *siteRelay {
+func (lk *serverLook) siteFor(name string, from netip.Addr) (at netip.AddrPort) {
 	lk.mu.Lock()
 	defer lk.mu.Unlock()
 	r := lk.sites[name]
 	if r == nil {
 		r = lk.sites[lk.eldest]
 	}
-	if r == nil || r.ProbeRelay == nil || from == r.target.Addr() && !from.IsLoopback() {
-		return nil
+	if r == nil || from == r.at.Addr() && !from.IsLoopback() {
+		return at
 	}
-	return r
+	return r.at
 }
 
 func (lk *serverLook) several() bool {

@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"net"
@@ -41,8 +42,10 @@ func isWay(a netip.AddrPort) bool {
 	return ok
 }
 
+// wayOf is the node by which the way is that addr stands for: to another node, or to an outsider
+// (outsiderAt). What goes there goes inside this node's session with that one.
 func wayOf(addr *net.UDPAddr) (r mesh.ID, ok bool) {
-	if addr == nil || len(addr.IP) != net.IPv6len || string(addr.IP[:8]) != "\xfdvia\x00\x00\x00\x00" {
+	if addr == nil || len(addr.IP) != net.IPv6len || string(addr.IP[:4]) != "\xfdvia" {
 		return r, false
 	}
 	return mesh.ID(addr.IP[8:]), true
@@ -64,6 +67,8 @@ func (x *Mesh) hand(r, to mesh.ID, how uint8, datagram []byte) (int, error) {
 func (x *Mesh) came(from mesh.ID, ev link.Event) {
 	other := mesh.ID(ev.Node)
 	switch {
+	case ev.How&frame.ViaOutsider != 0:
+		x.cameOf(from, ev)
 	case ev.How&frame.ViaPassedOn == 0:
 		if !x.hands.Load() || !x.between(from, other) {
 			return
@@ -72,7 +77,7 @@ func (x *Mesh) came(from mesh.ID, ev link.Event) {
 			x.handed.Add(uint64(n))
 		}
 	case ev.How&frame.ViaToMaker == 0:
-		x.server.byWay(x.ctx, from, other, ev.Data)
+		x.server.byWay(x.ctx, net.UDPAddrFromAddrPort(byWay(from)), other, ev.Data)
 	default:
 		x.wmu.Lock()
 		wires := x.wires[wayTo{by: from, to: other}]
@@ -98,23 +103,24 @@ func (x *Mesh) between(a, b mesh.ID) bool {
 	return true
 }
 
-// byWay takes a datagram of node a's that r handed on. Its session is the
-// server's as any is; nothing wraps the datagram, inside r's.
-func (s *Server) byWay(ctx context.Context, r, a mesh.ID, pkt []byte) {
+// byWay takes a datagram that a node handed on, which addr says: node a's, or, a zero, an
+// outsider's. The session is the server's as any is; nothing wraps the datagram, inside that node's.
+func (s *Server) byWay(ctx context.Context, addr *net.UDPAddr, a mesh.ID, pkt []byte) {
 	if len(pkt) < 4 {
 		return
 	}
-	addr := net.UDPAddrFromAddrPort(byWay(r))
 	if sid := binary.BigEndian.Uint32(pkt); sid != 0 {
 		s.mu.Lock()
 		ss := s.sessions[sid]
 		s.mu.Unlock()
 		if ss != nil && ss.key.node == a {
-			s.handle(ctx, pkt, addr, ss, nil)
+			s.handle(ctx, pkt, addr, ss, nil, false)
 		}
 		return
 	}
-	if i := slices.IndexFunc(s.keys.list(), func(k *serverKey) bool { return k.node == a && !k.removed.Load() }); i >= 0 {
+	if a == (mesh.ID{}) {
+		s.accept(ctx, pkt, addr, worn{}) // whose it is the handshake says
+	} else if i := slices.IndexFunc(s.keys.list(), func(k *serverKey) bool { return k.node == a && !k.removed.Load() }); i >= 0 {
 		s.accept(ctx, pkt, addr, worn{key: s.keys.list()[i], as: veiled}) // as the rest of its paths will be
 	}
 }
@@ -188,7 +194,7 @@ func (x *Mesh) ways(to mesh.ID) (by []netip.AddrPort) {
 		}
 		all = append(all, way{n.ID, there.RTT + on.RTT + time.Duration((there.Loss+on.Loss)*float64(link.WayLossCost))})
 	}
-	slices.SortFunc(all, func(a, b way) int { return int(a.cost - b.cost) })
+	slices.SortFunc(all, func(a, b way) int { return cmp.Compare(a.cost, b.cost) })
 	for _, w := range all[:min(len(all), maxWays)] {
 		by = append(by, byWay(w.by))
 	}

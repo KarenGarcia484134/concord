@@ -27,7 +27,10 @@ var ribSeq atomic.Int32
 
 // ribRoutes reads the table of one family, or both (AF_UNSPEC), as routes
 // out of an interface, by way of a gateway or not.
-func ribRoutes(af int) (map[routeSpec]bool, error) {
+func ribRoutes(af int) (map[routeSpec]bool, error) { return ribRoutesOf(af, ribSkip) }
+
+// ribRoutesOf is ribRoutes but for those whose flags skip says.
+func ribRoutesOf(af int, skip func(flags int) bool) (map[routeSpec]bool, error) {
 	b, err := route.FetchRIB(af, route.RIBTypeRoute, 0)
 	if err != nil {
 		return nil, err
@@ -51,7 +54,7 @@ func ribRoutes(af int) (map[routeSpec]bool, error) {
 	out := map[routeSpec]bool{}
 	for _, m := range msgs {
 		rm, ok := m.(*route.RouteMessage)
-		if !ok || len(rm.Addrs) <= unix.RTAX_GATEWAY || ribSkip(rm.Flags) {
+		if !ok || len(rm.Addrs) <= unix.RTAX_GATEWAY || skip(rm.Flags) {
 			continue
 		}
 		r, ok := ribSpec(rm, ifName)

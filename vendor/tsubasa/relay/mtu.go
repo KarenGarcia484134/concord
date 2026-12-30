@@ -82,7 +82,10 @@ func mtuTo(addr *net.UDPAddr) int {
 
 // sock is a client's socket, connected to its server. Where a router finds one of its datagrams too long the system says so in
 // place of the next read, or write. That datagram is lost, and nothing else is the matter.
-type sock struct{ *net.UDPConn }
+type sock struct {
+	*net.UDPConn
+	runs *sockRuns // nil: it takes one datagram at a time
+}
 
 func (s sock) Read(p []byte) (n int, err error) {
 	for n, err = s.UDPConn.Read(p); errors.Is(err, errTooLong); {

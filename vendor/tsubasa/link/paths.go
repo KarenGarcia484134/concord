@@ -73,6 +73,13 @@ const (
 	// question says nothing either way.
 	deadChance = 1e-6
 	lossInMost = 0.75
+	// Where there is somewhere else to ask at the same time, chance need not be as good as
+	// ruled out: one time in a hundred that is a handshake for nothing.
+	doubtChance = 1e-2
+	// And not before that many have been given their time, nor so long has gone by: what comes
+	// first after a rest is slow, and a browser does not send its hello again any sooner either.
+	doubtLeast = 2
+	doubtAfter = 300 * time.Millisecond
 	// The longest that an answer is taken to need on a path whose round trip was never measured:
 	// the handshake's may have the waits for what it sent again in it. And of questions that go
 	// one after another each is given a quarter of that at the most, for any of them may still
@@ -148,6 +155,7 @@ type PathStat struct {
 	MinRTT     time.Duration // shortest round trip seen; 0 before the first report
 	Sent       uint64        // datagrams this end sent on it, not counting its reports
 	Recv       uint64        // and received
+	Credit     int           // how many its flow carries each way, for all that is known; 0: any number
 
 	// The way back, as this end sees it arrive: what the peer chooses by.
 	LossIn   float64 // of what the peer sent on it; meaningful when InKnown
@@ -208,6 +216,7 @@ type pathSend struct {
 	asks    uint64 // every question put on the path
 	askedAt time.Time
 	need    int
+	doubt   int // and to doubt it (Unheard)
 	wait    time.Duration
 	dead    bool // found so, until a report comes
 	mute    bool // its flow is another than when it was found so, and no report has come by that either
@@ -231,6 +240,7 @@ type pathSend struct {
 	// it arrives, for the interval having passed. 0: none such yet.
 	reportedAt atomic.Int64
 	dueFrom    atomic.Int64
+	young      atomic.Bool // its flow is (Young)
 }
 
 // pathSet is a link's choice among its paths.
@@ -252,6 +262,8 @@ type pathSet struct {
 	via      atomic.Uint32 // the paths that go by way of another node (ByWay), a bit each
 	toTime   atomic.Uint32 // and between nodes those that are to be asked something at once, for how long they are to be known
 	heard    [crypto.MaxPaths]atomic.Bool
+	arrived  atomic.Int64 // when the latest went of what the peer is known to have, by any path, unix nanoseconds
+	asOne    atomic.Bool  // AsOne
 	gone     atomic.Bool  // the peer has let the session go (Over)
 	anew     atomic.Bool  // and begins anew
 	every    atomic.Int64 // the interval this end asked reports at, nanoseconds (WantReports)
@@ -358,7 +370,7 @@ func (l *Link) StreamPaths(room []uint8) (paths []uint8, most int, doubt uint32)
 				paths = room // there is nothing yet to compare the others with
 				break
 			}
-			if on && s.open && !s.dead && (int32(i) == apart) == (int32(steady) == apart) {
+			if on && s.open && !s.dead && (int32(i) == apart) == (int32(steady) == apart) && l.paths[i].flow.credit.Load() != OnTrial {
 				paths = append(paths, uint8(i))
 			}
 		}
@@ -713,6 +725,7 @@ func (l *Link) pathHeard(path uint8) {
 	l.ps.mu.Unlock()
 	if l.responder {
 		l.greet.Or(1 << path)
+		l.begins(path)
 	}
 	if l.viaRoom > 0 {
 		l.ps.toTime.Or(1 << path)
@@ -777,7 +790,7 @@ func (l *Link) evaluatePaths(now time.Time) {
 	current := *ps.active.Load()
 	var cands []candidate
 	for i := range ps.send {
-		if !ps.send[i].open {
+		if !ps.send[i].open || l.paths[i].flow.credit.Load() == OnTrial {
 			continue
 		}
 		c := candidate{id: uint8(i), dead: ps.deadLocked(i, now), via: ps.via.Load()&(1<<i) != 0}
@@ -878,6 +891,9 @@ func (l *Link) ApartPath() (path uint8, ok bool) {
 }
 
 func (l *Link) IsApart(path uint8) bool { return l.ps.apart.Load() == int32(path)+1 }
+
+// OnApart says whether the traffic is put on that (Alone).
+func (l *Link) OnApart() bool { return l.ps.alone.Load() }
 
 // ByWay says whether a path goes by way of another node. Among the others it is
 // a path like them; what goes on by way of the peer does not go by it
@@ -1000,11 +1016,13 @@ func (l *Link) asked(path uint8, now time.Time) {
 	if l.paths[path].est.MinRTT() == 0 {
 		wait = min(wait, unmeasured/4)
 	}
+	out, back := l.ways(int(path))
+	out.n, back.n = out.n+hello, back.n+hello
 	ps := &l.ps
 	ps.mu.Lock()
 	s := &ps.send[path]
 	if s.asked == 0 {
-		s.need, s.wait = need, wait
+		s.need, s.doubt, s.wait = need, questions(out, back, doubtChance), wait
 	}
 	s.asked++
 	s.asks++
@@ -1026,13 +1044,28 @@ func (l *Link) asked(path uint8, now time.Time) {
 // nothing, by the clock on the wall, for that goes on while a machine sleeps,
 // chance has less to explain: two are enough.
 func (l *Link) questionTerms(i int) (need int, wait time.Duration) {
+	need = questionsToDeath(l.ways(i))
+	if at := l.HeardAt(); !at.IsZero() && time.Now().Round(0).Sub(at.Round(0)) > longSilence {
+		need = min(need, 2)
+	}
+	wait = max(l.retell(1), 20*time.Millisecond)
+	if v := l.paths[i].est.View(); v.SRTT > 0 {
+		wait = answerTime(v)
+	}
+	if l.paths[i].est.MinRTT() == 0 {
+		wait = min(wait, unmeasured)
+	}
+	return need, wait
+}
+
+// ways is what was counted of path i, out and back.
+func (l *Link) ways(i int) (out, back way) {
 	var open [crypto.MaxPaths]bool
 	l.ps.mu.Lock()
 	for j := range l.ps.send {
 		open[j] = l.ps.send[j].open
 	}
 	l.ps.mu.Unlock()
-	var out, back way
 	for j, p := range l.paths {
 		loss, _ := p.est.Loss()
 		n := p.est.LossSamples()
@@ -1047,21 +1080,13 @@ func (l *Link) questionTerms(i int) (need int, wait time.Duration) {
 	if !l.timed.Load() {
 		out = back // a way never counted loses as the way back does
 	}
-	need = questionsToDeath(out, back)
-	if at := l.HeardAt(); !at.IsZero() && time.Now().Round(0).Sub(at.Round(0)) > longSilence {
-		need = min(need, 2)
-	}
-	wait = max(l.retell(1), 20*time.Millisecond)
-	if v := l.paths[i].est.View(); v.SRTT > 0 {
-		wait = answerTime(v)
-	}
-	if l.paths[i].est.MinRTT() == 0 {
-		wait = min(wait, unmeasured)
-	}
-	return need, wait
+	return out, back
 }
 
-const longSilence = time.Minute
+const (
+	longSilence = time.Minute
+	hello       = 2 // datagrams each way, at the least, that have come through once there is a session
+)
 
 // answerTime is how long an answer takes on a path, as its account has it:
 // a round trip and four times its variation (RFC 6298), at least 20 ms.
@@ -1092,12 +1117,18 @@ func (w way) loss() float64 {
 	return max((w.lost+2*others)/(w.n+2), 1/(w.n+w.othersN+2))
 }
 
-// questionsToDeath is how many questions in a row may go unanswered on a
-// path, out and back as counted, before chance alone explains it less often
-// than deadChance.
-func questionsToDeath(out, back way) int {
+// questions is how many in a row may go unanswered on a path, out and back as
+// counted, before chance alone explains it less often than that.
+func questions(out, back way, chance float64) int {
 	miss := 1 - (1-out.loss())*(1-back.loss())
-	return max(int(math.Ceil(math.Log(deadChance)/math.Log(math.Min(miss, lossInMost)))), 1)
+	return max(int(math.Ceil(math.Log(chance)/math.Log(math.Min(miss, lossInMost)))), 1)
+}
+
+func questionsToDeath(out, back way) int { return questions(out, back, deadChance) }
+
+func (l *Link) waysOf(path uint8) (out, back way, chance float64) {
+	out, back = l.ways(int(path))
+	return out, back, doubtChance
 }
 
 // Silent reports whether every path of the session is dead: the peer has
@@ -1112,6 +1143,10 @@ func (l *Link) Silent() bool {
 	now := time.Now()
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+	if ps.asOne.Load() {
+		_, silent := ps.unheardLocked(now, func(s *pathSend) int { return s.need })
+		return silent
+	}
 	silent := false
 	for i := range ps.send {
 		switch {
@@ -1123,6 +1158,50 @@ func (l *Link) Silent() bool {
 		}
 	}
 	return silent
+}
+
+// AsOne says that the flows of all paths go to one address and port, as a browser's do (a look): what
+// keeps one from being heard there keeps all. The session is Silent then as soon as one is dead and
+// nothing sent since has arrived by any.
+func (l *Link) AsOne() { l.ps.asOne.Store(true) }
+
+// Unheard reports whether nothing that this end has sent since a time is known to have arrived, by any
+// path, and chance alone would explain that one time in a hundred: enough to ask elsewhere, where there
+// is somewhere, but not to be Silent.
+func (l *Link) Unheard() (since time.Time, ok bool) {
+	l.ps.mu.Lock()
+	defer l.ps.mu.Unlock()
+	return l.ps.unheardLocked(time.Now(), doubted)
+}
+
+func doubted(s *pathSend) int { return min(s.doubt, s.need) }
+
+func (ps *pathSet) unheardLocked(now time.Time, enough func(*pathSend) int) (since time.Time, ok bool) {
+	for i := range ps.send {
+		s := &ps.send[i]
+		if t, silent := s.silentLocked(now, enough); silent && s.unackedSince.Load() > ps.arrived.Load() && (!ok || t.Before(since)) {
+			since, ok = t, true
+		}
+	}
+	return since, ok
+}
+
+// silentLocked reports whether enough was asked on the path since a time, with no answer.
+func (s *pathSend) silentLocked(now time.Time, enough func(*pathSend) int) (since time.Time, ok bool) {
+	at, asked := s.unackedSince.Load(), s.asked
+	if now.Sub(s.askedAt) < s.wait {
+		asked-- // the latest may still be answered
+	}
+	since = time.Unix(0, at)
+	return since, s.open && at != 0 && asked >= max(enough(s), doubtLeast) && now.Sub(since) >= doubtAfter
+}
+
+// ArrivedAt is when the latest went of what the peer is known to have of this end; the zero time for nothing.
+func (l *Link) ArrivedAt() time.Time {
+	if n := l.ps.arrived.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return time.Time{}
 }
 
 // Over says that the peer has let the session go: it is Silent from now on, whatever is
@@ -1262,7 +1341,9 @@ func (ps *pathSet) noteSend(path uint8, size int, now time.Time) {
 	last := s.lastSend.Swap(n)
 	switch since := s.unackedSince.Load(); {
 	case since == 0:
-		s.unackedSince.CompareAndSwap(0, n)
+		if s.unackedSince.CompareAndSwap(0, n) && s.young.Load() {
+			ps.alarm.by(now.Add(doubtAfter))
+		}
 	case n-last > int64(busyFor):
 		// The first datagram after a pause. The one before it -- a keepalive
 		// of an idle link, whose report was lost -- left the path unanswered
@@ -1335,6 +1416,9 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		}
 		ps.mu.Unlock()
 		owed := s.dueFrom.Load()
+		if h, _ := l.squelch(uint8(i)); open && h.After(now) {
+			d.by(h) // whoever looks after the flow looks then (FlowSilent)
+		}
 		switch {
 		case !open, dead && (!timed || rest), ps.over != nil && ps.over(uint8(i)):
 			continue
@@ -1385,8 +1469,8 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		if at := ps.lastEval.Add(evalEvery); busy && isActive(active, uint8(i)) && ps.deadLocked(i, now) && at.After(now) {
 			d.by(at) // found dead too soon after the last choice for another
 		}
-		if rest || !s.open || ps.deadLocked(i, now) || doubt&(1<<i) != 0 || slices.Contains(ask, uint8(i)) || ps.over != nil && ps.over(uint8(i)) {
-			continue // a dead path is asked, above, and one asked needs no probe
+		if rest || !s.open || ps.deadLocked(i, now) || doubt&(1<<i) != 0 || slices.Contains(ask, uint8(i)) || ps.over != nil && ps.over(uint8(i)) || l.paths[i].flow.saves(l.sess.Sealed(uint8(i))) {
+			continue // a dead path is asked, above, and one asked needs no probe; nor has a flow that is cut soon any for one
 		}
 		// Traffic that calls for a report is as good as a probe.
 		last, every, worth := onClock(now, s.lastSend.Load()), probeBusy, uint64(probeWorth)
@@ -1424,10 +1508,13 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		// A keepalive that does not ask: the peer reports what arrives on a
 		// path as often as this end said it wants (ReportEvery), these too,
 		// and not once for each. Nor are they all of one length.
-		out = append(out, l.sealOn(p, keepalive(rand.IntN(8))))
+		out = append(out, l.HereOn(p))
 	}
 	return out
 }
+
+// HereOn is a keepalive that asks nothing.
+func (l *Link) HereOn(path uint8) []byte { return l.sealOn(path, keepalive(rand.IntN(8))) }
 
 // Paths is what the link knows of each path it may send on.
 func (l *Link) Paths() []PathStat {
@@ -1443,7 +1530,7 @@ func (l *Link) Paths() []PathStat {
 		v := l.paths[i].est.View()
 		st := PathStat{ID: uint8(i), Dead: ps.deadLocked(i, now), Asked: ps.send[i].asked, Questions: ps.send[i].asks, MinRTT: l.paths[i].est.MinRTT(), Sent: ps.send[i].sent.Load(),
 			SRTT: v.SRTT, RTTVar: v.RTTVar, Queue: v.Queue, Rate: v.Bandwidth, Pressed: v.Told && v.Filled && v.Sampled && v.LimitedUntil == 0, Went: v.Delivered,
-			Fated: v.Fated, Lost: v.Lost}
+			Fated: v.Fated, Lost: v.Lost, Credit: int(l.paths[i].flow.credit.Load())}
 		if v.Knee > 0 {
 			st.Rate, st.Pressed = v.Knee, true
 		}
@@ -1535,6 +1622,7 @@ func (l *Link) OpenPath(path uint8) {
 	if s.spare = false; s.open {
 		return
 	}
+	defer l.flowBegins(path)
 	l.resetPathLocked(path)
 	s.open = true
 	ps.severalLocked()
@@ -1554,6 +1642,7 @@ func (l *Link) PathMoved(path uint8) {
 	l.ps.mu.Lock()
 	l.resetPathLocked(path)
 	l.ps.mu.Unlock()
+	l.begins(path)
 	l.By(time.Now())
 }
 
@@ -1568,6 +1657,7 @@ func (l *Link) PathAnew(path uint8) {
 	l.resetPathLocked(path)
 	s.mute = mute
 	l.ps.mu.Unlock()
+	l.begins(path)
 	l.By(time.Now())
 }
 
@@ -1620,7 +1710,19 @@ func (ps *pathSet) goingOn(paths []uint8) []uint8 {
 // PathBack says that a path goes on by another flow after a rest that ended the last (the
 // QUIC look). It goes the same way through the network for all anybody knows, as a flow that
 // has rested does: what was measured stands. The flow begins with a greeting.
-func (l *Link) PathBack(path uint8) { l.greet.Or(1 << path) }
+func (l *Link) PathBack(path uint8) {
+	l.greet.Or(1 << path)
+	l.begins(path)
+}
+
+// Leave says that another session has this one's place: what is on its way on this still comes, and
+// no flow is opened for it any more.
+func (l *Link) Leave() {
+	l.left.Store(true)
+	l.ps.news.Tell()
+}
+
+func (l *Link) Left() bool { return l.left.Load() }
 
 // resetPathLocked forgets what is known of a path's flow, each way. A path
 // that carried traffic stops until it is measured again: the choice is made

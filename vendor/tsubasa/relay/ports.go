@@ -68,40 +68,55 @@ const maxSocks = 256
 
 // CanListen says what is wrong with an address to listen at, as far as that shows in it.
 func CanListen(addr string) error {
-	host, first, _, ranged, err := listenRange(addr)
+	host, ranges, err := listenRanges(addr)
 	if err != nil {
 		return err
 	}
-	if ranged {
-		addr = net.JoinHostPort(host, strconv.Itoa(first))
+	if ranges != nil {
+		addr = net.JoinHostPort(host, strconv.Itoa(ranges[0][0]))
 	}
 	_, err = net.ResolveUDPAddr("udp", addr)
 	return err
 }
 
-// ListenPorts listens as ListenUDP does, on one port or on a range of them
-// given as HOST:FIRST-LAST; and where HOST leaves the address open, at each
-// address localAddresses names besides. A range, or several addresses, is
+// PortsAt are the ports that an address to listen at names.
+func PortsAt(addr string) (ports []uint16) {
+	_, ranges, err := listenRanges(addr)
+	if err != nil {
+		return nil
+	}
+	if ranges == nil {
+		_, port, _ := net.SplitHostPort(addr)
+		p, _ := net.LookupPort("udp", port)
+		ranges = [][2]int{{max(p, 1), p}}
+	}
+	for _, r := range ranges {
+		for p := r[0]; p <= r[1]; p++ {
+			ports = append(ports, uint16(p))
+		}
+	}
+	return ports
+}
+
+// ListenPorts listens as ListenUDP does, on one port or on several of them,
+// given as HOST:FIRST-LAST or by commas; and where HOST leaves the address open, at each
+// address localAddresses names besides. Several ports, or addresses, are
 // one wire to a server: see PortSet.
 func ListenPorts(addr string, reusePort bool) (packetWire, error) {
-	host, a, b, ranged, err := listenRange(addr)
+	host, ranges, err := listenRanges(addr)
 	if err != nil {
 		return nil, err
 	}
-	own := localAddresses(host)
-	if !ranged {
-		_, port, _ := net.SplitHostPort(addr)
-		if a, _ = net.LookupPort("udp", port); a == 0 || len(own) == 0 {
-			return ListenUDP(addr, reusePort) // any port, or the one socket: nothing to keep together
-		}
-		b = a
+	own, ports := localAddresses(host), PortsAt(addr)
+	if ranges == nil && (len(ports) == 0 || len(own) == 0) {
+		return ListenUDP(addr, reusePort) // any port, or the one socket: nothing to keep together
 	}
-	if (1+len(own))*(b-a+1) > maxSocks {
+	if (1+len(own))*len(ports) > maxSocks {
 		own = nil // more than a set counts: the open sockets alone, as it was
 	}
 	set := &PortSet{via: make(map[netip.AddrPort]portVia), own: len(own)}
-	for p := a; p <= b; p++ {
-		port := strconv.Itoa(p)
+	for _, p := range ports {
+		port := strconv.Itoa(int(p))
 		c, err := ListenUDP(net.JoinHostPort(host, port), reusePort)
 		if err != nil {
 			set.Close()
@@ -190,26 +205,38 @@ func (p *PortSet) widen(n int) {
 	}
 }
 
-// listenRange reads a listen address of one port, or of a range of them as
-// HOST:FIRST-LAST; ranged says which.
-func listenRange(addr string) (host string, first, last int, ranged bool, err error) {
+// listenRanges reads a listen address of several ports, HOST:FIRST-LAST or more such and single ones by commas. None for one port.
+func listenRanges(addr string) (host string, ranges [][2]int, err error) {
 	host, ports, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", 0, 0, false, err
+		return "", nil, err
 	}
-	a, b, ranged := strings.Cut(ports, "-")
-	if !ranged {
-		return host, 0, 0, false, nil
+	if !strings.ContainsAny(ports, "-,") {
+		return host, nil, nil
 	}
-	first, err1 := strconv.Atoi(a)
-	last, err2 := strconv.Atoi(b)
-	if err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {
-		return "", 0, 0, false, fmt.Errorf("relay: listen %q: a range of ports is FIRST-LAST, each from 1 to 65535", addr)
+	n, had := 0, make(map[int]bool)
+	for one := range strings.SplitSeq(ports, ",") {
+		a, b, ranged := strings.Cut(strings.TrimSpace(one), "-")
+		if !ranged {
+			b = a
+		}
+		first, err1 := strconv.Atoi(a)
+		last, err2 := strconv.Atoi(b)
+		if err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {
+			return "", nil, fmt.Errorf("relay: listen %q: several ports are FIRST-LAST, or by commas, each from 1 to 65535", addr)
+		}
+		if n += last - first + 1; n > frame.MaxPorts {
+			return "", nil, fmt.Errorf("relay: listen %q: more than %d ports, and a client is told of so many at most", addr, frame.MaxPorts)
+		}
+		for p := first; p <= last; p++ {
+			if had[p] {
+				return "", nil, fmt.Errorf("relay: listen %q: port %d is there twice", addr, p)
+			}
+			had[p] = true
+		}
+		ranges = append(ranges, [2]int{first, last})
 	}
-	if last-first+1 > frame.MaxPorts {
-		return "", 0, 0, false, fmt.Errorf("relay: listen %q: %d ports, and a client is told of %d at most", addr, last-first+1, frame.MaxPorts)
-	}
-	return host, first, last, true, nil
+	return host, ranges, nil
 }
 
 // listeners is the set's sockets, each as a wire that reads its own socket
@@ -265,7 +292,11 @@ func (p *PortSet) ports() []uint16 {
 		}
 	}
 	if len(p.socks) == 0 {
-		return p.fakes[0].ports()
+		for _, f := range p.fakes {
+			out = append(out, f.ports()...)
+		}
+		slices.Sort(out)
+		out = slices.Compact(out) // of either family
 	}
 	return out
 }

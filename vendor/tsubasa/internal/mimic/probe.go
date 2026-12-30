@@ -4,6 +4,7 @@ package mimic
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -18,23 +19,30 @@ import (
 // server for an address it has not validated, three times what the prober has sent, as the
 // site's own server would. That bounds reflection and does not prevent it.
 //
-// The limit ends as a QUIC server's does, when the address is validated. The relay has no keys of
-// the site's, and uses the section's other ground: the prober sends a packet to a connection ID
-// that the site chose, of at least 64 bits, which the site sent to the prober's address and
-// nowhere else. Without this a relayed download never finishes, and a prober that fetches a page
-// learns that this is no ordinary server. An ID that the prober had itself used before the site
-// sent it validates nothing: a Version Negotiation packet's is the common case.
+// The limit ends as a QUIC server's does, when the address is validated. Without that a relayed
+// download never finishes, and a prober that fetches a page learns that this is no ordinary server.
+// The section has two grounds:
+//
+//   - a Handshake packet, which takes keys that the site sent to the prober's address. The relay has
+//     none, and cannot tell a real one from another. The site can, and keeps to the limit until it has
+//     one: one that has kept to it so far is taken at its word. IDs are no help there: a site may have
+//     short ones, and tells the prober of further ones where the relay cannot read it;
+//   - a packet to a connection ID that the site chose, of at least 64 bits, which the site sent to the
+//     prober's address and nowhere else. An ID that the prober had itself used before the site sent
+//     it validates nothing: a Version Negotiation packet's is the common case.
 
 // amplificationFactor is RFC 9000's three.
 const amplificationFactor = 3
 
 // The relay's defaults. A flow with no datagram either way for probeIdle ends;
 // there are at most probeMaxFlows at once; a flow holds at most probeMaxHeld bytes
-// that are waiting for room.
+// that are waiting for room, and a buffer for one datagram of the site's, which has
+// come over a path of some 1500 bytes.
 const (
-	probeIdle     = 30 * time.Second
-	probeMaxFlows = 1024
-	probeMaxHeld  = 64 << 10
+	probeIdle        = 30 * time.Second
+	probeMaxFlows    = 1024
+	probeMaxHeld     = 64 << 10
+	probeMaxDatagram = 2048
 	// probeMaxReadErrors is how many errors in a row a flow's socket may report
 	// before the flow ends.
 	probeMaxReadErrors = 16
@@ -42,6 +50,9 @@ const (
 
 // ErrTooManyProbes is a new prober the relay has no flow left for.
 var ErrTooManyProbes = errors.New("mimic: the probe relay has as many flows as it allows")
+
+// ErrNoSite is a new prober with no site for him.
+var ErrNoSite = errors.New("mimic: no site to carry a prober to")
 
 // ErrProbeRelayClosed is a datagram offered to a relay that has been closed.
 var ErrProbeRelayClosed = errors.New("mimic: the probe relay is closed")
@@ -90,14 +101,13 @@ type ProbeConn interface {
 	Close() error
 }
 
-// ProbeRelayConfig says where flights go and how the relay reaches the network.
+// ProbeRelayConfig says how the relay reaches the network.
 type ProbeRelayConfig struct {
-	Target   netip.AddrPort                                 // the real site; the relay sends nowhere else
-	Send     func(to netip.AddrPort, b []byte) error        // the server's own socket, towards a prober
-	Dial     func(target netip.AddrPort) (ProbeConn, error) // nil: a UDP socket
-	Idle     time.Duration                                  // a flow with no datagram either way for this long ends; zero is probeIdle
-	MaxFlows int                                            // flows at once; zero is probeMaxFlows
-	Now      func() time.Time                               // nil is time.Now
+	Send     func(to netip.AddrPort, b []byte) error      // the server's own socket, towards a prober
+	Dial     func(site netip.AddrPort) (ProbeConn, error) // nil: a UDP socket
+	Idle     time.Duration                                // a flow with no datagram either way for this long ends; zero is probeIdle
+	MaxFlows int                                          // flows at once; zero is probeMaxFlows
+	Now      func() time.Time                             // nil is time.Now
 }
 
 // ProbeRelayStats counts what a relay has done.
@@ -112,8 +122,9 @@ type ProbeRelayStats struct {
 	SiteErrors int    // datagrams to or from the site that the network refused: each is lost, its flow goes on
 }
 
-// ProbeRelay carries the flights a server does not answer to the real site, with
-// one flow (and one socket to the site) per prober.
+// ProbeRelay carries the flights a server does not answer to a real site, with
+// one flow (and one socket to the site) per prober. A server has one for all the
+// sites it stands for: what flows take is the server's.
 type ProbeRelay struct {
 	cfg    ProbeRelayConfig
 	mu     sync.Mutex
@@ -132,9 +143,11 @@ type probeFlow struct {
 	held      [][]byte
 	heldBytes int
 	last      time.Time
-	// Until the address is validated: the connection IDs the site chose, and the
-	// ones the prober sent to before the site had answered with them.
+	// Until the address is validated: whether the site has gone past the limit, the
+	// connection IDs it chose, and the ones the prober sent to before the site had
+	// answered with them.
 	validated bool
+	over      bool
 	siteCIDs  [][]byte
 	ownCIDs   [][]byte
 	tooMany   bool // the prober used more IDs of its own than are remembered
@@ -158,6 +171,42 @@ func longHeaderCIDs(b []byte) (dcid, scid []byte, ok bool) {
 	return dcid, b[7+n : 7+n+m], true
 }
 
+// hasHandshake reports whether a Handshake packet is among those of a datagram.
+func hasHandshake(b []byte) bool {
+	for {
+		dcid, scid, ok := longHeaderCIDs(b)
+		if !ok {
+			return false
+		}
+		kind := b[0] >> 4 & 3
+		switch binary.BigEndian.Uint32(b[1:]) {
+		case 1:
+		case 0x6b3343cf: // version 2 has them one further on (RFC 9369)
+			kind = (kind + 3) & 3
+		default:
+			return false
+		}
+		b = b[7+len(dcid)+len(scid):]
+		switch kind {
+		case 2:
+			return true
+		case 3: // a Retry has no length
+			return false
+		case 0:
+			n, w := readVarint(b) // the token
+			if w == 0 || n > uint64(len(b)-w) {
+				return false
+			}
+			b = b[w+int(n):]
+		}
+		n, w := readVarint(b)
+		if w == 0 || n > uint64(len(b)-w) {
+			return false
+		}
+		b = b[w+int(n):]
+	}
+}
+
 func hasCID(set [][]byte, c []byte) bool {
 	for _, x := range set {
 		if bytes.Equal(x, c) {
@@ -167,12 +216,14 @@ func hasCID(set [][]byte, c []byte) bool {
 	return false
 }
 
-// fromProber looks at a datagram of a prober not yet validated: whether it is
-// sent to a connection ID the site chose, which validates the address, and
-// otherwise which ID of its own choosing the prober used.
+// fromProber looks at a datagram of a prober not yet validated: whether it
+// validates the address, and otherwise which ID of its own choosing the prober used.
 func (f *probeFlow) fromProber(b []byte) (validates bool) {
 	if len(b) == 0 {
 		return false
+	}
+	if f.amp.sent > 0 && !f.over && hasHandshake(b) {
+		return true
 	}
 	if b[0]&0x80 == 0 { // a short header: the destination ID follows the first byte, its length known only to the two ends
 		for _, c := range f.siteCIDs {
@@ -217,12 +268,12 @@ func (f *probeFlow) fromSite(b []byte) {
 // NewProbeRelay makes a relay, with the configuration's zero fields given their
 // defaults.
 func NewProbeRelay(cfg ProbeRelayConfig) (*ProbeRelay, error) {
-	if !cfg.Target.IsValid() || cfg.Send == nil {
-		return nil, errors.New("mimic: a probe relay needs a target and a send")
+	if cfg.Send == nil {
+		return nil, errors.New("mimic: a probe relay needs a send")
 	}
 	if cfg.Dial == nil {
-		cfg.Dial = func(target netip.AddrPort) (ProbeConn, error) {
-			return net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(target))
+		cfg.Dial = func(site netip.AddrPort) (ProbeConn, error) {
+			return net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(site))
 		}
 	}
 	if cfg.Idle <= 0 {
@@ -238,12 +289,12 @@ func NewProbeRelay(cfg ProbeRelayConfig) (*ProbeRelay, error) {
 }
 
 // Forward takes a datagram from a prober, at from, that the server did not
-// answer, and carries it to the site. What the site sends back reaches the prober
-// within the limit; the rest waits, and goes out when the prober's own datagrams
-// make room for it.
-func (r *ProbeRelay) Forward(from netip.AddrPort, b []byte) error {
+// answer, and carries it to the site he is talking to, which for a new one is
+// site. What it sends back reaches the prober within the limit; the rest waits,
+// and goes out when the prober's own datagrams make room for it.
+func (r *ProbeRelay) Forward(from, site netip.AddrPort, b []byte) error {
 	r.mu.Lock()
-	f, err := r.flowLocked(from)
+	f, err := r.flowLocked(from, site)
 	if err != nil {
 		r.mu.Unlock()
 		return err
@@ -273,7 +324,7 @@ func (r *ProbeRelay) Forward(from netip.AddrPort, b []byte) error {
 
 // read carries what the site sends on one flow to its prober, within the limit.
 func (r *ProbeRelay) read(f *probeFlow) {
-	buf := make([]byte, 65535)
+	buf := make([]byte, probeMaxDatagram)
 	errs := 0
 	for {
 		n, err := f.conn.Read(buf)
@@ -320,6 +371,8 @@ func (r *ProbeRelay) offerLocked(f *probeFlow, b []byte) bool {
 		r.stats.Sent += uint64(len(b))
 		return true
 	}
+	// What it begins within the limit a site may send, by how some count: quic-go's does.
+	f.over = f.over || f.amp.sent+uint64(f.heldBytes) >= amplificationFactor*f.amp.received
 	if f.heldBytes+len(b) > probeMaxHeld {
 		r.stats.Dropped++
 		return false
@@ -355,14 +408,17 @@ func (r *ProbeRelay) deliver(to netip.AddrPort, ds [][]byte) {
 	}
 }
 
-// flowLocked is the flow of a prober: the one open, or one opened now if there is
-// room for it.
-func (r *ProbeRelay) flowLocked(from netip.AddrPort) (*probeFlow, error) {
+// flowLocked is the flow of a prober: the one open, or one opened now to site if
+// there is room for it.
+func (r *ProbeRelay) flowLocked(from, site netip.AddrPort) (*probeFlow, error) {
 	if r.closed {
 		return nil, ErrProbeRelayClosed
 	}
 	if f, ok := r.flows[from]; ok {
 		return f, nil
+	}
+	if !site.IsValid() {
+		return nil, ErrNoSite
 	}
 	if len(r.flows) >= r.cfg.MaxFlows {
 		r.sweepLocked()
@@ -371,7 +427,7 @@ func (r *ProbeRelay) flowLocked(from netip.AddrPort) (*probeFlow, error) {
 		r.stats.Refused++
 		return nil, ErrTooManyProbes
 	}
-	conn, err := r.cfg.Dial(r.cfg.Target)
+	conn, err := r.cfg.Dial(site)
 	if err != nil {
 		return nil, err
 	}

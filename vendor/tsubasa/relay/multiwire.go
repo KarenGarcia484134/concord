@@ -3,8 +3,10 @@
 package relay
 
 import (
+	"errors"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,7 +34,7 @@ type multiWire struct {
 	fanned atomic.Bool // more than one wire: reads come from in
 	direct sync.Mutex  // held across a read of the one wire, while there is one
 
-	in     chan []byte   // datagrams read, each in a buffer from multiReadPool
+	in     chan *[]byte  // the skid buffer of all paths: datagrams read, each in room from multiReadPool
 	failed chan error    // the first wire's read error: without it there is no session
 	closed chan struct{} // closed by Close
 	once   sync.Once
@@ -47,11 +49,18 @@ type multiWire struct {
 // pathWire is one wire of a multiWire.
 type pathWire struct {
 	w    wireConn
+	st   *flowState
 	to   *net.UDPAddr // where it goes, of one that the handshake went out on
 	gone atomic.Bool  // closed on purpose: its reader ends without a word
 }
 
-var multiReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram); return &b }}
+// usualDatagram is the room that a datagram is read into: more than any has on a path of 1500
+// bytes. (It was that of the longest there may be, and on a phone, which has 50 MB, those that
+// waited were 13 of them.) One that fills it may have been cut, which is a loss as any other,
+// and there is room for all from then on.
+const usualDatagram = 2048
+
+var multiReadPool = sync.Pool{New: func() any { b := make([]byte, usualDatagram); return &b }}
 
 // retiredFor is how long a wire exchanged for another is still read: what the
 // server sent to the old flow before it heard the new one is on its way.
@@ -61,11 +70,12 @@ const retiredFor = 2 * time.Second
 // have carried nothing yet.
 func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	m := &multiWire{
-		in:     make(chan []byte, 256),
+		in:     make(chan *[]byte, 256),
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
 	}
-	pw := &pathWire{w: first}
+	pw := new(pathWire)
+	pw.w, pw.st = parted(first)
 	m.paths[0].Store(pw)
 	m.all = append(m.all, pw)
 	m.noteLooks()
@@ -84,19 +94,57 @@ func (m *multiWire) takes() []askedFlow {
 	return asked
 }
 
-// asks is where the path goes, if the handshake went out on it beside the first; else nil.
+// asks is where the path goes, if the handshake went out on it beside the first, or the state of its flow is kept; else nil.
 func (m *multiWire) asks(path uint8) *net.UDPAddr {
-	if pw := m.paths[path].Load(); pw != nil {
+	switch pw := m.paths[path].Load(); {
+	case pw == nil:
+		return nil
+	case pw.st != nil:
+		return pw.st.to
+	default:
 		return pw.to
 	}
+}
+
+// stateOf is the state of the flow of a path, nil if there is none, or none that is kept.
+func (m *multiWire) stateOf(path uint8) *flowState {
+	if pw := m.paths[path].Load(); pw != nil {
+		return pw.st
+	}
 	return nil
+}
+
+// flowsTo is how many paths have flows to one place, now or in turn, whose state is kept, under TCP headers or not.
+func (m *multiWire) flowsTo(to *net.UDPAddr, underTCP bool) (n int) {
+	for path := range m.paths {
+		f := m.stateOf(uint8(path))
+		if f == nil {
+			continue
+		}
+		cfg := f.config()
+		if (cfg.Transport == "faketcp") == underTCP && slices.ContainsFunc(cfg.goesTo(f.to), func(a *net.UDPAddr) bool { return placeAt(a) == placeAt(to) }) {
+			n++
+		}
+	}
+	return n
+}
+
+// flowsOf is how many paths have a flow whose state is kept, under TCP headers or not.
+func (m *multiWire) flowsOf(underTCP bool) (n int) {
+	for path := range m.paths {
+		if f := m.stateOf(uint8(path)); f != nil && (f.config().Transport == "faketcp") == underTCP {
+			n++
+		}
+	}
+	return n
 }
 
 // set makes w the wire of a path: of one more path, or in place of the wire
 // the path had, which is read for retiredFor more and then closed. It reports
 // false, and closes w, when the multiWire is closed. asked: see pathWire.to.
 func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
-	pw := &pathWire{w: w, to: asked}
+	pw := &pathWire{to: asked}
+	pw.w, pw.st = parted(w)
 	m.mu.Lock()
 	select {
 	case <-m.closed:
@@ -107,9 +155,9 @@ func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
 	}
 	m.all = append(m.all, pw)
 	m.mu.Unlock()
+	m.fan() // before the first is another
 	old := m.paths[path].Swap(pw)
 	m.noteLooks()
-	m.fan()
 	go m.read(path, pw)
 	if old != nil {
 		time.AfterFunc(retiredFor, func() { m.drop(old) })
@@ -145,6 +193,7 @@ func (m *multiWire) over(path uint8) bool {
 // drop closes one wire and forgets it.
 func (m *multiWire) drop(pw *pathWire) {
 	pw.gone.Store(true)
+	pw.st.ends()
 	_ = pw.w.Close()
 	m.mu.Lock()
 	for i, x := range m.all {
@@ -172,9 +221,19 @@ func (m *multiWire) fan() {
 }
 
 func (m *multiWire) read(path uint8, pw *pathWire) {
+	room := usualDatagram
 	for {
 		bp := multiReadPool.Get().(*[]byte)
-		n, err := pw.w.Read(*bp)
+		if cap(*bp) < room {
+			*bp = make([]byte, room)
+		}
+		n, err := pw.w.Read((*bp)[:cap(*bp)])
+		if long := errors.Is(err, errTooLong); long || n == cap(*bp) {
+			if room = maxDatagram; long {
+				multiReadPool.Put(bp)
+				continue
+			}
+		}
 		if err != nil {
 			multiReadPool.Put(bp)
 			select {
@@ -209,8 +268,9 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 			}
 			continue
 		}
+		*bp = (*bp)[:n]
 		select {
-		case m.in <- (*bp)[:n]:
+		case m.in <- bp:
 		case <-m.closed:
 			multiReadPool.Put(bp)
 			return
@@ -228,13 +288,13 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		m.direct.Unlock()
 	}
 	select {
-	case b := <-m.in: // one that is waiting is taken though the deadline has passed
-		return m.take(p, b), nil
+	case bp := <-m.in: // one that is waiting is taken though the deadline has passed
+		return m.take(p, bp), nil
 	default:
 	}
 	select {
-	case b := <-m.in:
-		return m.take(p, b), nil
+	case bp := <-m.in:
+		return m.take(p, bp), nil
 	case err := <-m.failed:
 		return 0, err
 	case <-m.deadline.Passed():
@@ -244,17 +304,18 @@ func (m *multiWire) Read(p []byte) (int, error) {
 	}
 }
 
-func (m *multiWire) take(p, b []byte) int {
-	n := copy(p, b)
-	b = b[:cap(b)]
-	multiReadPool.Put(&b)
+func (m *multiWire) take(p []byte, bp *[]byte) int {
+	n := copy(p, *bp)
+	multiReadPool.Put(bp)
 	return n
 }
 
 // Write sends a sealed packet on the wire of the path in its header. Anything
 // that is not one -- a handshake -- goes on the first, as does a packet for a
 // path that has no wire.
-func (m *multiWire) Write(p []byte) (int, error) {
+func (m *multiWire) Write(p []byte) (int, error) { return m.wireFor(p).Write(p) }
+
+func (m *multiWire) wireFor(p []byte) wireConn {
 	pw := m.paths[0].Load()
 	if len(p) >= 12 && p[0]|p[1]|p[2]|p[3] != 0 {
 		if q := int(p[4] & 0x7f); q < len(m.paths) {
@@ -263,7 +324,7 @@ func (m *multiWire) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	return pw.w.Write(p)
+	return pw.w
 }
 
 func (m *multiWire) SetReadDeadline(t time.Time) error {
@@ -289,6 +350,7 @@ func (m *multiWire) Close() error {
 		m.mu.Unlock()
 		for _, pw := range all {
 			pw.gone.Store(true)
+			pw.st.ends()
 			if cerr := pw.w.Close(); cerr != nil && err == nil {
 				err = cerr
 			}

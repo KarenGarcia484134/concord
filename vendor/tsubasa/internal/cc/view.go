@@ -56,6 +56,9 @@ type View struct {
 	Knee         float64
 	Resume       string
 	Keep         time.Duration // the queue the rate keeps on the way out while it cruises
+
+	Scarce bool // the path's flow takes few packets, and
+	Left   int  // so many more (Lend)
 }
 
 // InitialRTT is the round trip a path is taken to have before one is
@@ -73,6 +76,10 @@ func (e *Estimator) View() View {
 	if e.lengths != nil {
 		passes, drops = e.lengths.passes, e.lengths.drops
 	}
+	left := e.lends.n
+	if e.newest >= e.lends.from {
+		left = max(left-int(e.newest-e.lends.from)-1, 0)
+	}
 	var since time.Time
 	if si := e.sentAt(e.oldest); si != nil && e.sum > e.ackSum {
 		since = e.epoch.Add(si.at)
@@ -80,7 +87,7 @@ func (e *Estimator) View() View {
 	return View{
 		SRTT: e.srtt, RTTVar: e.rttvar, LastRTT: e.lastRTT, MinRTT: least, Queue: e.queue, Stood: r.qLast,
 		Out: e.out, OutLeast: near, OutKnown: e.outOK, First: r.initCwnd, OwnLoss: (e.own.sent - e.own.recv + 1) / (e.own.sent + 2),
-		InFlight: int(e.sum - e.ackSum), Since: since, Heard: e.heard, Window: r.cwnd(), Pacing: r.pacingRate(e.srtt),
+		InFlight: int(e.sum - e.ackSum), Since: since, Heard: e.heard, Window: r.cwnd(), Scarce: e.lends.n > 0, Left: left, Pacing: r.pacingRate(e.srtt),
 		Bandwidth: r.bw.get(), BDP: r.bdp(), MSS: r.mss, ProbeRTT: r.mode == bbrProbeRTT,
 		Delivered: e.last.Bytes, At: e.last.RecvAt, Fated: e.fated, Lost: e.lost, OwnFated: e.ownFated, OwnLost: e.ownLost,
 		Passes: passes, Drops: drops,
@@ -88,6 +95,14 @@ func (e *Estimator) View() View {
 		LossFactor: r.lossFactor(), LossBelow: r.lossDown, LossAt: r.lossUp, LossKnown: r.fateRuns > 0,
 		Overdriven: r.congested, Knee: r.knee, Resume: r.cr.outcome, Keep: r.keep(),
 	}
+}
+
+// Lend says that of the packets from a counter on the path's flow takes n, 0 for any number.
+func (e *Estimator) Lend(from uint64, n int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.changes.Add(1)
+	e.lends = credit{from, n}
 }
 
 // Offer is what a sender says before it sends: it has waiting bytes that
@@ -135,7 +150,7 @@ func (e *Estimator) Offer(waiting int, now time.Time) (limited bool) {
 		return e.limitedUntil > 0
 	}
 	r.crCheck(now, waiting)
-	if bw := r.bw.get(); (bw > 0 && inflight+uint64(waiting) < uint64(r.bdp())) ||
+	if bw := r.bw.get(); (bw > 0 && inflight+uint64(waiting) < uint64(r.bdp()+r.unheard())) ||
 		(bw == 0 && waiting < r.mss && int(inflight) < r.cwnd()) {
 		e.limitedUntil = max(e.limitedUntil, e.last.Bytes+inflight+uint64(waiting)+1)
 	}

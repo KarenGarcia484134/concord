@@ -22,8 +22,9 @@ type backNet struct{ fam, subnet, out string }
 // a flow that nobody answers are new to it. Noted anew with each, one third of such a flow went
 // through.) A port that a program of the host has is that program's, and one that the host sends
 // on to another goes there. (Address and port are
-// in a map each: nft 1.0.9, of Ubuntu 24.04, falls over an IPv6 address and a port in one.)
-func openNATRules(name string, nets []backNet) string {
+// in a map each: nft 1.0.9, of Ubuntu 24.04, falls over an IPv6 address and a port in one.) ofHost is
+// what a program of the host's is known by, or nothing.
+func openNATRules(name string, nets []backNet, ofHost string) string {
 	var maps, limits, notes, leads string
 	var outs []string
 	for _, n := range nets {
@@ -40,7 +41,7 @@ func openNATRules(name string, nets []backNet) string {
 		limits += of.Replace("\t\tFAM daddr SUBNET ct status dnat jump stranger\n")
 		notes += of.Replace(from + "delete " + who + " add " + who + "\n" + from + "delete " + port + " add " + port + "\n")
 	}
-	return strings.NewReplacer("TABLE", name, "OUTS", strings.Join(outs, ", "),
+	return strings.NewReplacer("TABLE", name, "OUTS", strings.Join(outs, ", "), "OFHOST", ofHost,
 		"MAPS", maps, "LIMITS", limits, "NOTES", notes, "LEADS", leads).Replace(`table inet TABLE
 delete table inet TABLE
 table inet TABLE {
@@ -55,7 +56,7 @@ NOTES	}
 		meta l4proto != udp return
 		iifname != { OUTS } return
 		fib daddr type != local return
-		socket transparent { 0, 1 } return
+		OFHOST
 LEADS	}
 }
 `)

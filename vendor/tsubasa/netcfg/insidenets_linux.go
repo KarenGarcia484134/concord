@@ -4,6 +4,6 @@ package netcfg
 
 // nodesOut has the system send on what the nodes at these addresses send out by this one and is
 // of no connection.
-func nodesOut(tun string, nodes []string) (undo func(), err error) {
-	return passOn(tun, nodes, nil, func([]opening) {})
+func nodesOut(tun string, nodes []string, own []uint16) (undo func(), err error) {
+	return passOn(tun, nodes, nil, own, func([]opening) {})
 }

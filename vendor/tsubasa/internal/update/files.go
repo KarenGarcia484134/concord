@@ -31,7 +31,7 @@ type kind int
 
 const (
 	alone       kind = iota
-	beside           // its panel is beside it, on Windows
+	beside           // its panel is beside it, on Windows and on Linux
 	application      // it is in one with its panel, on a Mac
 )
 
@@ -42,7 +42,11 @@ func Of(self string) Files {
 		return Files{app, filepath.Join("Contents", filepath.FromSlash(own)), app, application}
 	}
 	f := Files{filepath.Dir(self), filepath.Base(self), self, alone}
-	if _, err := os.Stat(filepath.Join(f.root, "yamabiko_gui.exe")); err == nil {
+	panel := "yamabiko_gui"
+	if runtime.GOOS == "windows" {
+		panel += ".exe"
+	}
+	if is, err := os.Stat(filepath.Join(f.root, panel)); err == nil && is.Mode().IsRegular() {
 		f.kind = beside
 	}
 	return f

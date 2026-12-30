@@ -137,13 +137,13 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 }
 
 // newInitiator is a handshake initiator announcing what this configuration does.
-func (c Config) newInitiator() (*crypto.Initiator, error) {
+func (c Config) newInitiator(inThirds bool) (*crypto.Initiator, error) {
 	i, err := crypto.NewInitiator(c.PSK)
 	if err == nil {
 		i.Announce(c.announced(crypto.Capabilities))
 	}
 	if err == nil && c.without&(crypto.CapPQ|crypto.Cap312) == 0 {
-		err = i.InPieces()
+		err = i.InPieces(inThirds)
 	}
 	return i, err
 }

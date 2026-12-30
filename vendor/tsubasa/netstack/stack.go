@@ -3,6 +3,8 @@
 package netstack
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -46,6 +48,28 @@ func (e endpoint) WaitRead() bool {
 		<-told
 	}
 	return true
+}
+
+// sent is Sent's.
+func (t stackTCP) sent(ctx context.Context, more int) []byte {
+	entry, told := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr)
+	t.wq.EventRegister(&entry)
+	defer t.wq.EventUnregister(&entry)
+	for {
+		var b bytes.Buffer
+		_, err := t.ep.Read(&b, tcpip.ReadOptions{Peek: true})
+		if b.Len() > more {
+			return b.Bytes()
+		}
+		if _, none := err.(*tcpip.ErrWouldBlock); err != nil && !none {
+			return nil // it has ended
+		}
+		select {
+		case <-told:
+		case <-ctx.Done():
+			return nil
+		}
+	}
 }
 
 var errReset = errors.New("the connection was reset")

@@ -1,7 +1,7 @@
 name: mac-adapter
 
 # The adapter on macOS, on the system itself: the utun device, the address
-# and the routes, the resolvers. A Mac is the one machine these are not tried
+# and the routes, the resolvers; and the fake-TCP wire. A Mac is the one machine these are not tried
 # on before a push, so they run here: when the adapter's packages have
 # changed, or when asked for.
 
@@ -12,6 +12,7 @@ on:
     paths:
       - "internal/tun/**"
       - "internal/netcfg/**"
+      - "internal/faketcp/**"
       - "tun/**"
       - "netcfg/**"
       - ".github/workflows/mac-adapter.yml"
@@ -32,7 +33,7 @@ jobs:
       - name: the adapter's tests, as root
         shell: bash
         run: |
-          pkgs=$(go list ./... | grep -E '/(tun|netcfg)$')
+          pkgs=$(go list ./... | grep -E '/(tun|netcfg|faketcp)$')
           failed=0
           for pkg in $pkgs; do
             go test -c -o "$RUNNER_TEMP/adapter.test" "$pkg"

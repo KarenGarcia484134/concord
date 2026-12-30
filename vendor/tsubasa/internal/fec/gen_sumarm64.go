@@ -45,8 +45,15 @@ func main() {
 	}
 	const c = uint64(0x1d1d1d1d1d1d1d1d)
 	w("DATA over<>+0(SB)/8, $%#x\nDATA over<>+8(SB)/8, $0\nDATA over<>+16(SB)/8, $%#x\nDATA over<>+24(SB)/8, $%#x\nGLOBL over<>(SB), RODATA|NOPTR, $32\n", over, c, c)
-	sum(1)
-	sum(2)
+	sum(1, true)
+	sum(2, true)
+	w(`// The same for processors that have no EOR3. One that takes instructions in
+// their order (Cortex-A53) would wait for each product before it is added: so
+// four are made back to back, a beat each, in V24 to V27, and then added, and the
+// sums stay where they are.
+`)
+	sum(1, false)
+	sum(2, false)
 	if err := os.WriteFile("sum_arm64.s", []byte(strings.TrimRight(b.String(), "\n")+"\n"), 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -71,18 +78,22 @@ func reduce(v int) byte {
 	return byte(v)
 }
 
-func sum(dests int) {
-	const most, spare, src, coef, tab = 32, 16, 17, 21, 30
+func sum(dests int, sha3 bool) {
+	const most, spare, src, coef, prod, tab = 32, 16, 17, 21, 24, 30
 	name, step, rec := fmt.Sprintf("sum%d", dests), 128/dests, 16+16*dests
 	frame := most*rec + 128 + 64
+	turn := 2 // so many sources a turn
+	if !sha3 {
+		name, turn = name+"NEON", 1
+	}
 	// R0, R1: where the destinations are read, R2, R3: written. R4: the first
 	// record, or, where R15 says that one is without another, what would be one
-	// before it; R5: how many pairs of them. R6: where in the sources, with 16
+	// before it; R5: how many turns of them. R6: where in the sources, with 16
 	// more in each of offs. R7: bytes to go, R14: bytes left over.
 	if dests == 1 {
-		w("// func sum1(dst *byte, srcs *[]byte, coefs *byte, k, n int)\nTEXT ·sum1(SB), 0, $%d-40\n\tMOVD dst+0(FP), R0\n\tMOVD srcs+8(FP), R10\n\tMOVD coefs+16(FP), R11\n\tMOVD k+24(FP), R5\n\tMOVD n+32(FP), R7", frame)
+		w("// func %s(dst *byte, srcs *[]byte, coefs *byte, k, n int)\nTEXT ·%[1]s(SB), 0, $%d-40\n\tMOVD dst+0(FP), R0\n\tMOVD srcs+8(FP), R10\n\tMOVD coefs+16(FP), R11\n\tMOVD k+24(FP), R5\n\tMOVD n+32(FP), R7", name, frame)
 	} else {
-		w("// func sum2(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)\nTEXT ·sum2(SB), 0, $%d-56\n\tMOVD dst1+0(FP), R0\n\tMOVD dst2+8(FP), R1\n\tMOVD srcs+16(FP), R10\n\tMOVD coefs1+24(FP), R11\n\tMOVD coefs2+32(FP), R12\n\tMOVD k+40(FP), R5\n\tMOVD n+48(FP), R7", frame)
+		w("// func %s(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)\nTEXT ·%[1]s(SB), 0, $%d-56\n\tMOVD dst1+0(FP), R0\n\tMOVD dst2+8(FP), R1\n\tMOVD srcs+16(FP), R10\n\tMOVD coefs1+24(FP), R11\n\tMOVD coefs2+32(FP), R12\n\tMOVD k+40(FP), R5\n\tMOVD n+48(FP), R7", name, frame)
 	}
 	w("\tMOVD $over<>(SB), R13\n\tVLD1 (R13), [V%d.B16, V%d.B16]", tab, tab+1)
 
@@ -104,35 +115,48 @@ func sum(dests int) {
 		}
 	}
 	w("\tMOVD R8, R10\n\tANDS $%d, R7, R14\n\tSUB R14, R7", step-1)
-	w("\n\tMOVD $0, R6\n\tAND $1, R5, R15\n\tCBZ R15, %seven\n\tSUB $%d, R4\n%seven:\n\tADD $1, R5\n\tLSR $1, R5", name, rec, name)
+	w("\n\tMOVD $0, R6")
+	if sha3 {
+		w("\tAND $1, R5, R15\n\tCBZ R15, %seven\n\tSUB $%d, R4\n%seven:\n\tADD $1, R5\n\tLSR $1, R5", name, rec, name)
+	}
 	w("%scolumn:", name)
-	for i := range 17 {
+	for i := range 15 + turn {
 		w("\tVMOVI $0, V%d.B16", i)
 	}
 	offs := []int{6, 16, 17, 19, 20, 21, 22, 23}[:step/16]
 	for i, r := range offs[1:] {
 		w("\tADD $%d, R6, R%d", 16*i+16, r)
 	}
-	if dests == 1 {
+	var ahead []int // the lines that the next bytes begin
+	switch {
+	case dests == 1:
+		ahead = []int{24, 25}
 		w("\tADD $191, R6, R24\n\tADD $255, R6, R25")
+	case !sha3:
+		ahead = []int{24}
+		w("\tADD $127, R6, R24")
 	}
-	w("\tMOVD R4, R8\n\tMOVD R5, R9\n\tCBNZ R15, %sodd\n\tPCALIGN $32\n%spair:", name, name)
+	w("\tMOVD R4, R8\n\tMOVD R5, R9")
+	if sha3 {
+		w("\tCBNZ R15, %sodd", name)
+	}
+	w("\tPCALIGN $32\n%sturn:", name)
 	free, at := spare, make([]int, 16)
 	for i := range at {
 		at[i] = i
 	}
-	for s := range 2 {
+	for s := range turn {
 		if s == 1 {
 			w("%sodd:", name)
 		}
 		w("\tMOVD %d(R8), R12", s*rec+16*dests)
 		if dests == 1 {
 			w("\tFMOVQ %d(R8), F%d", s*rec, coef)
-			for _, r := range []int{24, 25} { // the two lines that the next 128 bytes begin
-				w("\tWORD $%#x // PRFM PLDL1KEEP, [X12, X%d]", 0xF8A06800|r<<16|12<<5, r)
-			}
 		} else {
 			w("\tFLDPQ %d(R8), (F%d, F%d)", s*rec, coef, coef+1)
+		}
+		for _, r := range ahead {
+			w("\tWORD $%#x // PRFM PLDL1KEEP, [X12, X%d]", 0xF8A06800|r<<16|12<<5, r)
 		}
 		for i := range 16 {
 			if s == 1 {
@@ -152,16 +176,29 @@ func sum(dests int) {
 			if dests == 2 {
 				c += half
 			}
+			if !sha3 {
+				free = prod + i%4
+			}
 			if x%2 == 0 {
 				w("\tVPMULL V%d.B8, V%d.B8, V%d.H8", c, src+x/2, free)
 			} else {
 				w("\tVPMULL2 V%d.B16, V%d.B16, V%d.H8", c, src+x/2, free)
 			}
-			w("\tVEOR V%d.B16, V%d.B16, V%d.B16", at[i], free, free)
-			free, at[i] = at[i], free
+			if sha3 {
+				w("\tVEOR V%d.B16, V%d.B16, V%d.B16", at[i], free, free)
+				free, at[i] = at[i], free
+			} else if i%4 == 3 {
+				for j := range 4 {
+					w("\tVEOR V%d.B16, V%d.B16, V%[2]d.B16", prod+j, i-3+j)
+				}
+			}
 		}
 	}
-	w("\tADD $%d, R8\n\tSUBS $1, R9\n\tBNE %spair\n", 2*rec, name)
+	w("\tADD $%d, R8\n\tSUBS $1, R9\n\tBNE %sturn\n", turn*rec, name)
+	eor3 := "\tVEOR3 V%d.B16, V%d.B16, V%d.B16, V%[3]d.B16"
+	if !sha3 {
+		eor3 = "\tVEOR V%[1]d.B16, V%[3]d.B16, V%[3]d.B16\n\tVEOR V%[2]d.B16, V%[3]d.B16, V%[3]d.B16"
+	}
 	const low, was = 17, 19
 	for d := range dests {
 		for i := 0; i < 8/dests; i += 2 {
@@ -170,7 +207,9 @@ func sum(dests int) {
 				a := (d*8/dests + i + h) * 2
 				w("\tVUZP1 V%d.B16, V%d.B16, V%d.B16\n\tVUZP2 V%d.B16, V%d.B16, V%d.B16\n\tVUSHR $4, V%d.B16, V%d.B16", a+1, a, low+h, a+1, a, a, a, a+1)
 				w("\tWORD $%#x // PMUL V%d.16B, V%d.16B, V%d.16B", 0x6e209c00|(tab+1)<<16|a<<5|a, a, a, tab+1)
-				w("\tVTBL V%d.B16, [V%d.B16], V%d.B16\n\tVEOR3 V%d.B16, V%d.B16, V%d.B16, V%d.B16\n\tVEOR V%d.B16, V%d.B16, V%d.B16", a+1, tab, a+1, a, a+1, low+h, low+h, low+h, was+h, low+h)
+				w("\tVTBL V%d.B16, [V%d.B16], V%d.B16", a+1, tab, a+1)
+				w(eor3, a, a+1, low+h)
+				w("\tVEOR V%d.B16, V%d.B16, V%d.B16", low+h, was+h, low+h)
 			}
 			w("\tFSTPQ (F%d, F%d), %d(R%d)", low, low+1, 16*i, d+2)
 		}
