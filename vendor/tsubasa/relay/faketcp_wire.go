@@ -131,7 +131,7 @@ type streamWire interface {
 	Say(data [][]byte) error
 	Again(data [][]byte) error
 	Arrived()
-	Ahead() bool
+	At() int
 	RTT() time.Duration
 }
 

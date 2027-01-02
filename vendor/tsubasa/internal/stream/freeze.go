@@ -62,6 +62,7 @@ type frozenStream struct {
 	ID                       uint64
 	Local, Accepted, Waiting bool // Waiting: for Accept
 	Addr                     string
+	Last                     bool
 
 	Unsent                          []byte
 	Next, Unacked, PeerMax, HeardAt uint64
@@ -220,7 +221,7 @@ func (s *Stream) freeze() frozenStream {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := frozenStream{
-		ID: s.id, Local: s.local, Accepted: s.accepted, Addr: s.addr,
+		ID: s.id, Local: s.local, Accepted: s.accepted, Addr: s.addr, Last: s.last,
 		Unsent: s.sendQ.appendAt(nil, 0, s.sendQ.len()),
 		Next:   s.sendNext, Unacked: s.unacked, PeerMax: s.peerMax, HeardAt: s.heardAt, PeerTold: s.peerTold, Closed: s.writeClosed,
 		FinSent: s.finSent, FinAcked: s.finAcked, OpenSent: s.openSent, OpenAcked: s.openAcked,
@@ -311,7 +312,7 @@ func Thaw(cfg Config, f *Frozen) (*Conn, []*Stream) {
 
 func thawStream(c *Conn, f *frozenStream) *Stream {
 	s := newStream(c, f.ID, f.Addr, f.Local)
-	s.accepted = f.Accepted
+	s.accepted, s.last = f.Accepted, f.Last
 	s.sendQ.push(f.Unsent)
 	s.sendNext, s.unacked, s.peerMax, s.heardAt, s.peerTold, s.writeClosed = f.Next, f.Unacked, f.PeerMax, f.HeardAt, f.PeerTold, f.Closed
 	s.finSent, s.finAcked, s.openSent, s.openAcked = f.FinSent, f.FinAcked, f.OpenSent, f.OpenAcked

@@ -45,6 +45,7 @@ func main() {
 	lookSite := flag.String("look-site", "", "the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients' looks ask for (-look-name, look-name in yamabiko), once one has, at port 443")
 	obfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record's header under TCP headers. The other end reads either")
 	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux, root); auto listens on both UDP and faketcp.")
+	knock := flag.Bool("knock", true, "under a look, begins the flows of a client that asks for it: some networks cut those that are begun at its end after a few datagrams, and let the others be")
 	reorder := flag.Bool("reorder", true, "resequence received DATA so path reordering does not false-trigger retransmits in an inner TCP tunnel")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
 	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
@@ -91,6 +92,7 @@ func main() {
 		log.Fatalf("tsubasa-server: resolve upstream: %v", err)
 	}
 	cfg := relay.Config{
+		Knock:       *knock,
 		PSK:         crypto.DerivePSK(pw),
 		Win:         win,
 		MaxWire:     *mtu,

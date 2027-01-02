@@ -762,7 +762,7 @@ func (l *Listener) Again(data [][]byte, to netip.AddrPort) error {
 	if p.state.Load() < owing {
 		return net.ErrClosed
 	}
-	return l.s.sendAgain(p.ep, p.base, data, againMost)
+	return errors.Join(l.s.sendAgain(p.ep, p.base, data, againMost), l.s.sendAgain(p.ep, p.base, data, againLeast))
 }
 
 // End ends a connection that goes on as no client's does, with a last word. It is nothing to one that is a client's.

@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strconv"
@@ -26,18 +27,18 @@ func ParseRate(s string) (int64, error) {
 	return int64(v * mult), nil
 }
 
-// rateLine holds the stream connections that share a MaxRate to it: each
+// Uplink holds the stream connections that share a MaxRate to it: each
 // packet takes its time on the line, and its connection's next waits for
 // the end of it. Connections that always have a packet ready take turns; one
 // that sends little leaves the rest to the others.
-type rateLine struct {
+type Uplink struct {
 	mu   sync.Mutex
 	next time.Time
 }
 
 // take puts a datagram of n bytes on the line, of so many bits a second, and returns when it is
 // through.
-func (l *rateLine) take(n int, bits int64) time.Time {
+func (l *Uplink) take(n int, bits int64) time.Time {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -56,13 +57,13 @@ func (s *Server) streamReserve(st *serverStreams) func(int) time.Time {
 	}
 	return func(n int) time.Time {
 		_, over := st.cur.Load().link.StreamOverhead()
-		return s.rateLine.take(n+over, s.cfg.MaxRate)
+		return s.cfg.Uplink.take(n+over, s.cfg.MaxRate)
 	}
 }
 
 // streamReserve holds a client's stream connection to its MaxRate, as it is at the time.
 func (c *Client) streamReserve() func(int) time.Time {
-	line := new(rateLine)
+	line := cmp.Or(c.cfg().Uplink, new(Uplink))
 	return func(n int) time.Time {
 		rate := c.cfg().MaxRate
 		if rate <= 0 {

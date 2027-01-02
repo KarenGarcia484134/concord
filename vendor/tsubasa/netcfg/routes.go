@@ -33,6 +33,7 @@ type Routes struct {
 	host   *HostRoutes               // Hosts
 	split  [2]*routeSet              // Split's, and what goes outside by them beside its servers
 	beside [2][]string
+	to     [2][]netip.Addr // where the tunnel's own packets go: that is outside, by whoever's route
 	stop   context.CancelFunc
 	done   chan struct{}
 }
@@ -109,7 +110,7 @@ func (r *Routes) look() {
 			continue // there is none just now: the system says when there is
 		}
 		out := routeSpec{iface: iface, gateway: gw}
-		if sign := r.sign(v6); out == was && (!sign.IsValid() || !r.t.inside(sign)) && !r.unanswered(v6) {
+		if out == was && !r.astray(v6) && !r.unanswered(v6) {
 			continue
 		}
 		if r.out[v6] = out; v6 == 0 {
@@ -129,19 +130,45 @@ func (r *Routes) look() {
 				log.Print(err)
 			}
 		}
-	}
-}
-
-// sign is an address that is outside by one of ours: without that, it is inside.
-func (r *Routes) sign(v6 int) netip.Addr {
-	for _, s := range r.sets[v6] {
-		if s, ok := s.(*routeSet); ok {
-			if i := slices.IndexFunc(s.mine, func(m routeSpec) bool { return m.iface != r.t.tun }); i >= 0 {
-				return netip.MustParsePrefix(s.mine[i].prefix).Addr()
+		for _, a := range r.to[v6] {
+			if v6 == 0 && r.host != nil && r.t.inside(a) { // Keep found another's route for it, which has gone
+				if err := r.host.Set(a, false); err != nil && !errors.Is(err, ErrHostRouteTaken) {
+					log.Print(err)
+				}
 			}
 		}
 	}
-	return netip.Addr{}
+}
+
+// astray is whether something goes inside that is to be outside: what the tunnel's own packets go to, each by itself, for
+// what has it outside may be somebody else's route; and of what is by ours one that speaks for all.
+func (r *Routes) astray(v6 int) bool {
+	at := slices.Clone(r.to[v6])
+	for _, s := range r.sets[v6] {
+		if s, ok := s.(*routeSet); ok {
+			if i := slices.IndexFunc(s.mine, func(m routeSpec) bool { return m.iface != r.t.tun }); i >= 0 {
+				at = append(at, netip.MustParsePrefix(s.mine[i].prefix).Addr())
+				break
+			}
+		}
+	}
+	return slices.ContainsFunc(at, r.t.inside)
+}
+
+// goesTo notes where the tunnel's own packets go. (mu)
+func (r *Routes) goesTo(servers ...netip.Addr) {
+	for _, a := range servers {
+		if a = a.Unmap().WithZone(""); !a.IsValid() {
+			continue
+		}
+		at := &r.to[0]
+		if a.Is6() {
+			at = &r.to[1]
+		}
+		if !slices.Contains(*at, a) {
+			*at = append(*at, a)
+		}
+	}
 }
 
 // unanswered is whether AnswerBack's way out has gone.
@@ -173,6 +200,7 @@ func (r *Routes) Into(cidrs []string, servers []*net.UDPAddr) error {
 		pins, err := pinsFor(f[0], f[1])
 		if err == nil {
 			r.mu.Lock()
+			r.goesTo(hostsOf(servers)...)
 			_, err = r.put(v6, f[0], r.reached(pins), new([]string))
 			r.mu.Unlock()
 		}
@@ -197,6 +225,7 @@ func (r *Routes) Split(direct []string, servers []*net.UDPAddr) error {
 		return err
 	}
 	r.mu.Lock()
+	r.goesTo(hostsOf(servers)...)
 	r.beside[0] = direct
 	if r.split[0], err = r.put(0, []string{"0.0.0.0/0"}, r.reached(servers4), &r.beside[0]); err == nil {
 		err = r.again(1, append(r.beside[1], r.reached(servers6)...))
@@ -222,6 +251,9 @@ func (r *Routes) Direct(direct []string) error {
 
 // Keep has one more server stay outside.
 func (r *Routes) Keep(server netip.Addr) error {
+	r.mu.Lock()
+	r.goesTo(server)
+	r.mu.Unlock()
 	if server.Is4() {
 		if err := r.Hosts().Set(server, false); !errors.Is(err, ErrHostRouteTaken) { // one that is there leads outside too
 			return err
@@ -231,6 +263,13 @@ func (r *Routes) Keep(server netip.Addr) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.again(1, append(r.beside[1], netip.PrefixFrom(server, 128).String()))
+}
+
+func hostsOf(servers []*net.UDPAddr) (at []netip.Addr) {
+	for _, s := range servers {
+		at = append(at, s.AddrPort().Addr())
+	}
+	return at
 }
 
 // again has beside be what goes outside besides Split's servers. (mu)

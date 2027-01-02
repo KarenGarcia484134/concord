@@ -70,6 +70,8 @@ func (c Config) shaped() bool { return c.Obfs || c.lookQUIC() || c.lookSegments(
 // (which sent again 300, 600, 1200 and 2400 ms after its first flight).
 const lookResend = 300 * time.Millisecond
 
+const sitesAtOnce = 4 // Client.atOnce
+
 // How long the look's site is given to take a connection, and to answer when it is asked
 // what its answer looks like; and how often it is asked, and again (its certificate changes).
 const (
@@ -123,9 +125,9 @@ func untilAnswered(wc wireConn, cfg Config, within time.Duration, flight [][]byt
 		return nil, 0, err
 	}
 	say := func(d [][]byte) error { return writeAll(wc, d) }
-	repeat, ahead := say, func() bool { return false }
+	repeat := say
 	if tcp, ok := wc.(streamWire); ok {
-		say, repeat, ahead = tcp.Say, tcp.Again, tcp.Ahead
+		say, repeat = tcp.Say, tcp.Again
 	}
 	if err := say(flight); err != nil {
 		return nil, 0, err
@@ -146,13 +148,14 @@ func untilAnswered(wc wireConn, cfg Config, within time.Duration, flight [][]byt
 			return nil, 0, cerr
 		}
 		if err == nil {
-			if sess, err := take(buf[:n]); sess != nil || err != nil {
+			sess, err := take(buf[:n])
+			if sess != nil || err != nil && err != mimic.ErrGap {
 				return sess, time.Since(start), err
 			}
-			if missing || !ahead() {
+			if err == nil || missing {
 				continue
 			}
-			missing = true // there is an answer, and its beginning was lost: it is asked for at once
+			missing = true // there is an answer, and a part of it was lost: it is asked for at once
 		} else if !isTimeout(err) {
 			return nil, 0, err
 		}
@@ -388,6 +391,9 @@ func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr, co
 			ss := s.session(o.Path.SID, w)
 			if ss != nil && o.Path.Back {
 				ss.cameBack(o.Path.Path, addr)
+				if o.Path.Other {
+					ss.link.PathMoved(o.Path.Path) // here and not as it moves: what goes behind the hello may have come before it
+				}
 			}
 			_ = s.sendRaw(o.Out, addr)
 			s.asksFor(ss, o.Path.Path, o.Name)
@@ -587,8 +593,8 @@ func (s *Server) askSiteQUIC(ctx context.Context, addr, host string) (mimic.Site
 }
 
 // handshakeSegments makes a session over a client's wire of segments as a TLS
-// handshake: the hello in two segments, sent again when no answer has come, and
-// the first segment of the server's answer is all it needs. It returns the
+// handshake: the hello, sent again when no answer has come, and as much of the
+// server's answer as it needs, however the two are cut. It returns the
 // session, upgraded, and how long it took from the first sending. path and
 // within are lookHandshake's. A further path's flow is one of who comes again: the
 // first has been answered, or is about to be.
@@ -601,13 +607,19 @@ func handshakeSegments(wc wireConn, cfg Config, path *crypto.PathJoin, within ti
 	if err != nil {
 		return nil, 0, err
 	}
-	sess, took, err := untilAnswered(wc, cfg, within, hello, func() ([][]byte, error) { return hs.Hello(), nil }, hs.Receive)
+	tcp, ok := wc.(streamWire)
+	sess, took, err := untilAnswered(wc, cfg, within, hello, func() ([][]byte, error) { return hs.Hello(), nil }, func(seg []byte) (*crypto.Session, error) {
+		if !ok {
+			return hs.Receive(0, seg)
+		}
+		return hs.Receive(tcp.At(), seg)
+	})
 	if err != nil {
 		return nil, 0, err
 	}
 	if fin, err := hs.Finished(); err == nil { // what a client sends on having the answer; the server needs none of it
-		if tcp, ok := wc.(streamWire); ok {
-			tcp.Arrived() // all of the answer, and not the first segment alone
+		if ok {
+			tcp.Arrived() // all of the answer, and not as much as was needed
 		}
 		_, _ = wc.Write(fin)
 	}

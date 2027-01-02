@@ -318,6 +318,23 @@ func ownPart(p []byte) []byte {
 	return r.b[n:]
 }
 
+// awaited says that a packet has something in it that somebody may wait for: a stream's opening, bytes, a datagram.
+func awaited(p []byte) bool {
+	r := &reader{b: ownPart(p)}
+	r.uv() // its number
+	r.uv() // and the watermark
+	for r.err == nil && len(r.b) > 0 {
+		switch t := r.byte(); {
+		case t == fMaxData: // room for the streams, which goes ahead of them
+			r.uv()
+			r.uv()
+		default:
+			return t == fOpen || t == fStream || t == fDatagram || t&^3 == fLast
+		}
+	}
+	return false
+}
+
 // Idle says that a packet has nothing in it of what goes on the streams: reports, or a
 // ping that keeps the connection.
 func Idle(p []byte) bool {

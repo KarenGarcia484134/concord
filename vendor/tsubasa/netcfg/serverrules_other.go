@@ -7,7 +7,7 @@ package netcfg
 import "net/netip"
 
 // SetupServer is Linux's.
-func SetupServer(_, _ []uint16, _ bool) *ServerRules { return &ServerRules{} }
+func SetupServer(_, _ []uint16, _ bool, _ []uint16) *ServerRules { return &ServerRules{} }
 
 func (*ServerRules) Undo() {}
 

@@ -215,6 +215,7 @@ type pathSend struct {
 	asked   int
 	asks    uint64 // every question put on the path
 	askedAt time.Time
+	askedNo uint64 // and its number
 	need    int
 	doubt   int // and to doubt it (Unheard)
 	wait    time.Duration
@@ -260,7 +261,7 @@ type pathSet struct {
 	doubt    atomic.Uint32 // the paths by which the peer may not be reached (doubtPaths), a bit each
 	held     atomic.Uint32 // and the one it was last heard by
 	via      atomic.Uint32 // the paths that go by way of another node (ByWay), a bit each
-	toTime   atomic.Uint32 // and between nodes those that are to be asked something at once, for how long they are to be known
+	toTime   atomic.Uint32 // and those that are to be asked something at once: between nodes, for how long they are to be known, or again (toldAfter)
 	heard    [crypto.MaxPaths]atomic.Bool
 	arrived  atomic.Int64 // when the latest went of what the peer is known to have, by any path, unix nanoseconds
 	asOne    atomic.Bool  // AsOne
@@ -387,6 +388,9 @@ func (l *Link) StreamPaths(room []uint8) (paths []uint8, most int, doubt uint32)
 		most = len(paths)
 	}
 	if !slices.ContainsFunc(paths[len(room):], func(id uint8) bool { return doubt&(1<<id) == 0 }) {
+		if held := uint8(ps.held.Load()); doubt&(1<<held) == 0 {
+			paths = append(paths[:len(room)], held) // the peer is there, though that has just begun anew and is not timed yet
+		}
 		doubt = 0
 	}
 	return paths, most, doubt
@@ -736,14 +740,23 @@ func (l *Link) pathHeard(path uint8) {
 	l.By(time.Now())
 }
 
-// pathReporting is called when a report for a path has arrived and before it is
+// pathReporting is called when a report for a path, up to packet number, has arrived and before it is
 // measured: if the path was dead, the report is the first of a new count.
-func (l *Link) pathReporting(path uint8, now time.Time) {
+func (l *Link) pathReporting(path uint8, number uint64, now time.Time) {
 	l.ps.mu.Lock()
+	l.ps.answeredLocked(&l.ps.send[path], number)
 	wasDead := l.ps.deadLocked(int(path), now)
 	l.ps.mu.Unlock()
 	if wasDead {
 		l.paths[path].est.SkipOutage() // what was sent into the outage is not the path's loss
+	}
+}
+
+// answeredLocked notes that the packets of a path up to number have come, and when the latest question went, if that is one of them. (Of
+// the others that is known where they are timed.)
+func (ps *pathSet) answeredLocked(s *pathSend, number uint64) {
+	if at := s.askedAt.UnixNano(); !s.askedAt.IsZero() && number >= s.askedNo && at > ps.arrived.Load() {
+		ps.arrived.Store(at)
 	}
 }
 
@@ -1011,7 +1024,7 @@ func (ps *pathSet) deadLocked(i int, now time.Time) bool {
 // given -- are the path's as the first of them found it: unanswered, what
 // this end has on its way there only grows, and the verdict would wait for
 // as long as it went on sending.
-func (l *Link) asked(path uint8, now time.Time) {
+func (l *Link) asked(path uint8, ctr uint64, now time.Time) {
 	need, wait := l.questionTerms(int(path))
 	if l.paths[path].est.MinRTT() == 0 {
 		wait = min(wait, unmeasured/4)
@@ -1026,7 +1039,7 @@ func (l *Link) asked(path uint8, now time.Time) {
 	}
 	s.asked++
 	s.asks++
-	s.askedAt = now
+	s.askedAt, s.askedNo = now, crypto.ParseCounter(ctr).Number
 	due := now.Add(s.wait)
 	ps.mu.Unlock()
 	l.By(due)
@@ -1404,6 +1417,7 @@ func (l *Link) PathProbes() [][]byte {
 func (l *Link) probes(now time.Time, d *due) [][]byte {
 	ps := &l.ps
 	var ask []uint8
+	var out [][]byte
 	timed := l.timed.Load() // else only what was asked of the peer is followed up
 	rest := ps.resting(now)
 	for i := range ps.send {
@@ -1416,8 +1430,14 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		}
 		ps.mu.Unlock()
 		owed := s.dueFrom.Load()
+		if owed == 0 && l.paths[i].flow.stalls(l.sess.Sealed(uint8(i))) {
+			owed = s.unackedSince.Load() // word of so few is not worth telling, and is waited for here
+		}
 		if h, _ := l.squelch(uint8(i)); open && h.After(now) {
 			d.by(h) // whoever looks after the flow looks then (FlowSilent)
+		}
+		if open {
+			out = l.train(out, uint8(i))
 		}
 		switch {
 		case !open, dead && (!timed || rest), ps.over != nil && ps.over(uint8(i)):
@@ -1443,9 +1463,13 @@ func (l *Link) probes(now time.Time, d *due) [][]byte {
 		}
 		ask = append(ask, uint8(i))
 	}
-	out := make([][]byte, 0, len(ask))
 	for _, p := range ask {
-		out = append(out, l.KeepaliveOn(p))
+		if l.after[p].Load() != nil {
+			w, _ := l.askWhich(p)
+			out = append(out, w)
+		} else {
+			out = append(out, l.KeepaliveOn(p))
+		}
 		ps.mu.Lock()
 		if s := &ps.send[p]; s.dead {
 			d.by(s.askedAt.Add(ps.deadWaitLocked(s, now)))
@@ -1539,7 +1563,7 @@ func (l *Link) Paths() []PathStat {
 		}
 		st.Loss, st.Known = l.paths[i].est.Loss()
 		st.On = l.paths[i].est.LossSamples()
-		st.Judged = ps.send[i].judged
+		st.Judged = l.paths[i].est.LossCounted() >= ps.judge() // and of an only one, which is not chosen
 		st.Active = isActive(active, uint8(i))
 		st.DataOut = -1
 		if at := ps.send[i].dataAt.Load(); at != 0 {
@@ -1630,6 +1654,15 @@ func (l *Link) OpenPath(path uint8) {
 	l.By(time.Now())
 }
 
+// ClosePath says that this end sends no more on a path that carries nothing (OnTrial), and that its number is there for another (SparePath). What
+// the peer sends there still is taken.
+func (l *Link) ClosePath(path uint8) {
+	l.ps.mu.Lock()
+	l.ps.send[path].open = false
+	l.ps.mu.Unlock()
+	l.ps.news.Tell()
+}
+
 // PathMoved says that a path's flow has been exchanged for another -- other
 // ports, so another way through the network -- and what was measured of the
 // old one is not the new one's. An end that exchanges a flow says so with
@@ -1661,10 +1694,19 @@ func (l *Link) PathAnew(path uint8) {
 	l.By(time.Now())
 }
 
+// PathCame has what comes on a path counted from now on alone: what the peer had under way by the flow before is here.
+func (l *Link) PathCame(path uint8) {
+	l.rmu.Lock()
+	l.paths[path].in.Reset()
+	l.paths[path].dataAt = time.Time{}
+	l.rmu.Unlock()
+}
+
 // PathElsewhere is PathMoved for a path that goes on from another network: it starts from the rate
 // it had, carefully (cc.Estimator.Resume), as a session made in another's place does.
 func (l *Link) PathElsewhere(path uint8) {
 	r, ok := l.paths[path].est.Retained()
+	l.proven.Store(false)
 	l.PathMoved(path)
 	l.reachAnew(path)
 	if ok {
@@ -1737,6 +1779,7 @@ func (l *Link) resetPathLocked(path uint8) {
 	s.reportedAt.Store(time.Now().UnixNano())
 	s.bytesThen.Store(s.bytes.Load())
 	s.dueFrom.Store(0)
+	s.dataAt.Store(0)
 	l.paths[path].est.Reset()
 	l.paths[path].est.Seed(l.HandshakeRTT())
 	for j := range l.paths {

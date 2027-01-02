@@ -6,9 +6,11 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/checksum"
 	"github.com/AFK-in-RL/tsubasa/tun"
 )
 
@@ -27,7 +29,7 @@ type tunDevice interface {
 // inner IP the first time it sends, so replies find their way home.
 type tunHub struct {
 	dev  tunDevice
-	own  []netip.Prefix // this server's addresses in the tunnel
+	own  []netip.Prefix // this server's addresses in the tunnel, each with the tunnel's network
 	mu   sync.RWMutex
 	byIP map[netip.Addr]hubRoute // inner client IP -> owning session + its deliver fn
 	kept eventLog                // packets of one client for another that were dropped
@@ -39,8 +41,8 @@ type tunHub struct {
 // same inner IP re-homing onto a fresh session on a transport switch).
 type hubRoute struct {
 	owner   any
-	deliver deliver
-	since   time.Time // when owner came by it
+	deliver deliver   // nil: it is owner's, and has yet to be said how
+	was     *hubRoute // who had it until owner came with it, and has it again if that lets go of it; nil: nobody
 }
 
 // deliver sends a packet to a client: with what else out has for clients, or if that is nil at
@@ -51,20 +53,85 @@ func newTunHub(dev tunDevice) *tunHub {
 	return &tunHub{dev: dev, byIP: make(map[netip.Addr]hubRoute)}
 }
 
-// register has what is for ip go to owner. What is for the server itself stays here, whoever
-// says that he has the address.
-func (h *tunHub) register(ip netip.Addr, owner any, deliver deliver) (own bool) {
-	if containsAddr(h.own, ip) {
-		return true
+// register has what is for ip go to owner. What is for the server itself stays here, whoever says that he has the address.
+func (h *tunHub) register(ip netip.Addr, owner any, deliver deliver) {
+	if !h.isOwn(ip) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.byIP[ip] = hubRoute{owner: owner, deliver: deliver}
 	}
+}
+
+// lets has owner have ip until it is known whether who had it is there, which it says: of several that come at one time
+// that is who had it before any of them.
+func (h *tunHub) lets(ip netip.Addr, owner any, deliver deliver) (had any) {
 	h.mu.Lock()
-	r := hubRoute{owner: owner, deliver: deliver, since: time.Now()}
-	if had := h.byIP[ip]; had.owner == owner {
-		r.since = had.since
+	defer h.mu.Unlock()
+	r := hubRoute{owner: owner, deliver: deliver}
+	switch was, ok := h.byIP[ip]; {
+	case ok && was.owner == owner:
+		r.was = was.was
+	case ok && was.was != nil && was.was.owner == owner: // it says so again, and has it back
+	case ok && was.was != nil:
+		had, r.was = was.was.owner, was.was
+	case ok:
+		had, r.was = was.owner, &was
 	}
 	h.byIP[ip] = r
-	h.mu.Unlock()
-	return false
+	return had
+}
+
+// passes gives owner what from has of ip.
+func (h *tunHub) passes(ip netip.Addr, from, owner any, deliver deliver) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch r := h.byIP[ip]; {
+	case r.owner == from:
+		r.owner, r.deliver = owner, deliver
+		h.byIP[ip] = r
+	case r.was != nil && r.was.owner == from:
+		r.was = &hubRoute{owner: owner, deliver: deliver}
+		h.byIP[ip] = r
+	}
+}
+
+func (h *tunHub) isOwn(ip netip.Addr) bool {
+	return slices.ContainsFunc(h.own, func(p netip.Prefix) bool { return p.Addr() == ip })
+}
+
+// owner is the session that has ip.
+func (h *tunHub) owner(ip netip.Addr) any {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.byIP[ip].owner
+}
+
+// lend gives owner an address that nobody has, the last such of nets, of those that may is true of; the zero one: there is none.
+func (h *tunHub) lend(nets []netip.Prefix, may func(netip.Addr) bool, owner any) netip.Addr {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, p := range nets {
+		a, tries := lastOf(p), 0
+		if p.Addr().Is4() && p.Bits() < 31 {
+			a = a.Prev() // the last is everybody's, and the first nobody's
+		}
+		for ; p.Contains(a) && (p.IsSingleIP() || a != p.Masked().Addr()) && tries < 1<<12; a, tries = a.Prev(), tries+1 {
+			if _, has := h.byIP[a]; !has && !h.isOwn(a) && may(a) {
+				h.byIP[a] = hubRoute{owner: owner}
+				return a
+			}
+		}
+	}
+	return netip.Addr{}
+}
+
+func lastOf(p netip.Prefix) netip.Addr {
+	b := p.Addr().AsSlice()
+	for i := p.Bits(); i < len(b)*8; i++ {
+		b[i/8] |= 0x80 >> (i % 8)
+	}
+	a, _ := netip.AddrFromSlice(b)
+	return a
 }
 
 // unregister removes ip's route only if owner still owns it. A stale session being
@@ -73,41 +140,17 @@ func (h *tunHub) register(ip netip.Addr, owner any, deliver deliver) (own bool) 
 // session that shares this hub).
 func (h *tunHub) unregister(ip netip.Addr, owner any) {
 	h.mu.Lock()
-	if r, ok := h.byIP[ip]; ok && r.owner == owner {
+	defer h.mu.Unlock()
+	switch r, ok := h.byIP[ip]; {
+	case !ok:
+	case r.owner == owner && r.was != nil:
+		h.byIP[ip] = *r.was
+	case r.owner == owner:
 		delete(h.byIP, ip)
+	case r.was != nil && r.was.owner == owner:
+		r.was = nil
+		h.byIP[ip] = r
 	}
-	h.mu.Unlock()
-}
-
-// holder is a session that holds inner addresses, as the hub sees it.
-type holder interface {
-	// gone says whether it was asked whether it is there and did not answer
-	// (link.Silent).
-	gone() bool
-	// doubt has it asked, unless it was heard within an answer's time or a
-	// question waits on it already.
-	doubt()
-}
-
-// reclaim gives ip to owner, which sends from it, where the session that has
-// it -- one that sent from it later -- was asked whether it is there and did
-// not answer; one not yet asked is asked. One that answers keeps the
-// address: silence says nothing of a session that owed no answer. It says
-// whether that one has had it for so long that owner's client did not leave
-// the address to it: there are two.
-func (h *tunHub) reclaim(ip netip.Addr, owner any, deliver deliver) (two bool) {
-	h.mu.RLock()
-	has := h.byIP[ip]
-	h.mu.RUnlock()
-	if has.owner == owner {
-		return false
-	}
-	if o, ok := has.owner.(holder); ok && !o.gone() {
-		o.doubt()
-		return time.Since(has.since) > crowdAfter
-	}
-	h.register(ip, owner, deliver)
-	return false
 }
 
 // fromClient takes a packet a client sent. One for an inner address another
@@ -251,22 +294,221 @@ func (u *hubUpstream) Close() error              { return nil }
 // clobbered when this one is reaped. The deliver closure encodes one reply over
 // the session's link to its current peer.
 func (s *Server) registerHub(ss *serverSession, clientPkt []byte) {
-	if src, _, ok := innerIPs(clientPkt); ok {
-		s.route(ss, src)
+	src, _, ok := innerIPs(clientPkt)
+	if !ok || !ss.addInner(src) {
+		return
+	}
+	if o, ok := s.hub.owner(src).(*serverSession); ok && !o.gone() && containsAddr(s.hub.own, src) {
+		s.claims(ss, src, o) // a packet has overtaken the client's word (holds), or is from one that gives none
+		return
+	}
+	s.takes(ss, src)
+}
+
+// Two of one address.
+//
+// Two devices may come with the same address in the tunnel: by one configuration, or by addresses that each drew for
+// itself. The later goes by another here, a free one of the tunnel's: its packets have that in the place of its own from
+// here on, and what comes for that goes to it as for its own. Neither of the two need know.
+//
+// But mostly who comes with an address that somebody has is that same client, begun again, and whom it had its session
+// with before is nobody any more. So it has the address at once, and whoever had it is asked whether he is there. Is something
+// that went to him after that known to have arrived, then there are two, and he keeps it. A client that has moved to a
+// new session answers on the old one no longer, and says so besides (inPlaceOf).
+//
+// An address that is none of the tunnel's is of a device behind a client, which may be behind another by now: the later has it.
+
+// alias is an address of a client's, and what it goes by here.
+type alias struct{ is, as netip.Addr }
+
+// claim is an address of a session's that another has come with.
+type claim struct {
+	ip netip.Addr
+	by *serverSession
+	of *Server // by's
+}
+
+// takes has the hub send what is for ip, an inner address that ss's client has come with, to ss.
+func (s *Server) takes(ss *serverSession, ip netip.Addr) {
+	if s.hub.isOwn(ip) {
+		s.another(ss, ip)
+	} else if o, ok := s.hub.lets(ip, ss, s.deliverTo(ss, ip)).(*serverSession); ok {
+		s.claims(ss, ip, o)
 	}
 }
 
-// route has the hub send what is for inner address ip to ss, if ss does not
-// hold the address yet.
-func (s *Server) route(ss *serverSession, ip netip.Addr) {
-	if ss.addInner(ip) && s.hub.register(ip, ss, s.deliverTo(ss)) {
-		s.hasMine(ip)
+// claims has o, which has or had ip, be asked whether its client is there: else it is ss's.
+func (s *Server) claims(ss *serverSession, ip netip.Addr, o *serverSession) {
+	if o == ss || o.gone() || ss.heir.Load() != nil || ss.asked.Load() != 0 || ip.IsLinkLocalUnicast() { // ss is asked itself, or nothing is sent there
+		return
+	}
+	c := claim{ip, ss, s}
+	o.mu.Lock()
+	first := !slices.Contains(o.claimed, c)
+	if first {
+		o.claimed = append(o.claimed, c)
+		o.asked.Store(time.Now().UnixNano())
+	}
+	o.mu.Unlock()
+	if first {
+		o.ask()
 	}
 }
 
-// hasMine warns that a client goes by this server's own address.
-func (s *Server) hasMine(ip netip.Addr) {
-	s.crowded("a client has the address %v in the tunnel, which is this server's own. It has its pages, and no answers to DNS or any other UDP: give it a tun-addr of its own", ip)
+// stays is called once ss's client is known to be there still, whose addresses others have come with: it keeps them, and each of
+// those goes by another. (Where there is none, all stays as it is until ss is gone.)
+func (s *Server) stays(ss *serverSession) {
+	claimed := ss.answers()
+	if ss.heir.Load() != nil {
+		return
+	}
+	for _, c := range claimed {
+		if !hasAddr(ss.inners(), c.ip) {
+			continue
+		}
+		ours, both := containsAddr(s.hub.own, c.ip), hasAddr(c.by.inners(), c.ip)
+		if ours {
+			s.hub.register(c.ip, ss, s.deliverTo(ss, c.ip))
+		}
+		if !both || ours && c.of.another(c.by, c.ip) {
+			continue
+		} else if !ours {
+			s.crowded("two clients send from the address %v, and what comes back for it goes to the later one", c.ip)
+		}
+		ss.mu.Lock()
+		ss.claimed = append(ss.claimed, c) // it is not asked for that again
+		ss.mu.Unlock()
+	}
+}
+
+// answers takes what ss was asked for.
+func (ss *serverSession) answers() (claimed []claim) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	claimed, ss.claimed = ss.claimed, nil
+	ss.asked.Store(0)
+	return claimed
+}
+
+// another has ss's client go by another address here than ip, which is somebody else's.
+func (s *Server) another(ss *serverSession, ip netip.Addr) (ok bool) {
+	nets := s.hub.own
+	if ss.key != nil && ss.key.allowed != nil {
+		nets = ss.key.allowed
+	}
+	free := s.hub.lend(nets, func(a netip.Addr) bool { return a.Is4() == ip.Is4() && s.keys.mayHold(ss.key, a) }, ss)
+	if !free.IsValid() {
+		s.crowded("a client has the address %v in the tunnel, which is another's, and there is none free that it may have. It has its pages, and no answers to DNS or any other UDP: give it a tun-addr of its own", ip)
+		return false
+	}
+	ss.mu.Lock()
+	var all []alias
+	if was := ss.aliases.Load(); was != nil {
+		all = slices.Clone(*was)
+	}
+	if i := slices.IndexFunc(all, func(a alias) bool { return a.as == ip }); i >= 0 {
+		all[i].as = free
+	} else {
+		all = append(all, alias{ip, free})
+	}
+	ss.aliases.Store(&all)
+	if !ss.swaps(ip, free) { // it said that it has it, and may not
+		ss.innerAddrs, ss.saidAddrs = append(ss.innerAddrs, free), append(ss.saidAddrs, free)
+	}
+	ss.mu.Unlock()
+	s.hub.register(free, ss, s.deliverTo(ss, free))
+	select {
+	case <-ss.done:
+		s.hub.unregister(free, ss) // it was closed meanwhile
+	default:
+	}
+	s.cfg.notef("session %d: its address in the tunnel, %v, is another's, and it goes by %v here", ss.link.ID(), ip, free)
+	return true
+}
+
+// swaps has ss hold one address for another, if it holds that (mu).
+func (ss *serverSession) swaps(from, to netip.Addr) (held bool) {
+	for _, all := range [][]netip.Addr{ss.innerAddrs, ss.saidAddrs} {
+		if i := slices.Index(all, from); i >= 0 {
+			all[i], held = to, true
+		}
+	}
+	return held
+}
+
+// goesBy is what an address of its client's is here, and has is the reverse.
+func (ss *serverSession) goesBy(a netip.Addr) netip.Addr {
+	if all := ss.aliases.Load(); all != nil {
+		for _, of := range *all {
+			if of.is == a {
+				return of.as
+			}
+		}
+	}
+	return a
+}
+
+func (ss *serverSession) has(a netip.Addr) netip.Addr {
+	if all := ss.aliases.Load(); all != nil {
+		for _, of := range *all {
+			if of.as == a {
+				return of.is
+			}
+		}
+	}
+	return a
+}
+
+// turns has a packet of ss's client's be from the address that it goes by.
+func (ss *serverSession) turns(pkt []byte) {
+	if ss.aliases.Load() == nil {
+		return
+	}
+	if src, _, ok := innerIPs(pkt); ok {
+		if as := ss.goesBy(src); as != src {
+			checksum.Readdress(pkt, src, as)
+		}
+	}
+}
+
+// reclaim looks for ss's inner addresses where other sessions have them, once its client was heard.
+func (s *Server) reclaim(ss *serverSession) {
+	now := time.Now()
+	if now.UnixNano()-ss.reclaimed.Load() < int64(reclaimEvery) {
+		return
+	}
+	ss.reclaimed.Store(now.UnixNano())
+	for _, ip := range ss.inners() {
+		if o, ok := s.hub.owner(ip).(*serverSession); !ok || o != ss && o.gone() {
+			s.hub.register(ip, ss, s.deliverTo(ss, ip))
+		} else {
+			s.claims(ss, ip, o)
+		}
+	}
+}
+
+// follow gives ss the inner addresses of old, whose client has moved there: as they are, and with whoever has come with one
+// meanwhile.
+func (s *Server) follow(ss, old *serverSession) {
+	claimed := old.answers()
+	if all := old.aliases.Load(); all != nil {
+		ss.mu.Lock()
+		ss.aliases.Store(all)
+		for _, a := range *all {
+			ss.swaps(a.is, a.as) // it may have said already what it has
+		}
+		ss.mu.Unlock()
+		for _, a := range *all {
+			s.hub.unregister(a.is, ss)
+		}
+	}
+	for _, ip := range old.inners() {
+		ss.addInner(ip)
+		s.hub.passes(ip, old, ss, s.deliverTo(ss, ip))
+	}
+	for _, c := range claimed {
+		c.of.claims(c.by, c.ip, ss)
+	}
 }
 
 // holds takes a client's word for the inner addresses of one family it
@@ -274,20 +516,27 @@ func (s *Server) hasMine(ip netip.Addr) {
 // whoever had them, and no longer what is for one it said before and does
 // not say now.
 func (s *Server) holds(ss *serverSession, said []netip.Prefix, six bool) {
-	word := s.keys.taken(s.cfg, ss.key, said)
+	for i, p := range said {
+		if p.IsSingleIP() {
+			as := ss.goesBy(p.Addr())
+			said[i] = netip.PrefixFrom(as, as.BitLen())
+		}
+	}
+	word, others := s.keys.taken(ss.key, said)
 	var gone []netip.Addr
 	ss.mu.Lock()
 	ss.saidAddrs, ss.innerAddrs, gone = retake(ss.saidAddrs, ss.innerAddrs, word, six)
-	held := ss.innerAddrs
 	ss.mu.Unlock()
 	for _, a := range gone {
 		s.hub.unregister(a, ss)
 	}
-	deliver := s.deliverTo(ss)
 	for _, a := range word {
-		if hasAddr(held, a) && s.hub.register(a, ss, deliver) {
-			s.hasMine(a)
+		if hasAddr(ss.inners(), a) {
+			s.takes(ss, a)
 		}
+	}
+	for _, a := range others {
+		s.another(ss, a)
 	}
 }
 
@@ -317,17 +566,22 @@ func retake(said, held, word []netip.Addr, six bool) (nowSaid, nowHeld, gone []n
 	return nowSaid, nowHeld, gone
 }
 
-// deliverTo sends a reply over ss's link to its client, where that is now.
+// deliverTo sends a reply for ip, by which ss's client goes, over ss's link to its client, where that is now.
 //
 // It is not sendUp, in two things. What is sent to a client here does not
 // keep its session: among several clients a packet for one's address comes
 // from whoever sends there, and says nothing of whether the client is. And
 // nothing is paced (-cc): the one loop that reads the device for every
 // client would wait out one client's pace while the others' packets stood.
-func (s *Server) deliverTo(ss *serverSession) deliver {
+func (s *Server) deliverTo(ss *serverSession, ip netip.Addr) deliver {
+	is := ss.has(ip)
+	other := is != ip
 	return func(reply []byte, out *outgoing) {
 		if peer, _ := ss.snapshot(); peer == nil {
 			return
+		}
+		if other {
+			checksum.Readdress(reply, ip, is)
 		}
 		wires, err := ss.link.Encode(reply)
 		if err != nil {

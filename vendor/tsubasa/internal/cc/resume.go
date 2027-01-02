@@ -2,21 +2,24 @@
 
 package cc
 
-import "time"
+import (
+	"cmp"
+	"time"
+)
 
 // Careful Resume (RFC 9959). A path that an earlier session measured need not find its rate again
 // from the initial window, one doubling a round trip, which over 230 ms took the first two seconds
 // of every transfer. It starts near the rate it was told of instead:
 //
-//   - Reconnaissance: as any connection, until it has a round trip sample and more to send than
-//     the initial window allows. A round trip outside half to twice the remembered one says that
-//     the path is another: the memory is not used.
-//   - Unvalidated: for one round trip it paces at half the remembered rate, the random loss it was
-//     told of made up for.
+//   - Reconnaissance: as any connection, until it has a round trip, the handshake's if no other, and
+//     more to send than the initial window allows. A round trip outside half to twice the remembered
+//     one says that the path is another: the memory is not used.
+//   - Unvalidated: for one round trip it paces at three quarters of the remembered rate, the random
+//     loss it was told of made up for.
 //   - Validating: when that has been acknowledged or found lost. Loss well above the remembered
-//     one, or round trips that grew a queue, mean that the path cannot carry it: it goes back to
-//     half of what was delivered and starts over from there. Otherwise it goes on upward, as
-//     startup does.
+//     one means that the path cannot carry it: it goes back to half of what was delivered and starts
+//     over from there. Otherwise it goes on upward, as startup does. A queue that grows meanwhile
+//     ends it at once, and the rate is then the one that the packets arrive at.
 //
 // What is remembered, and where, is the caller's (relay/streams.go).
 
@@ -34,6 +37,13 @@ type Resume struct {
 	// More says that the path had not been seen full: it carries that, and may
 	// carry any amount more.
 	More bool
+	// All is what the paths of the session carry together for long, and nothing that one begins by.
+	All float64
+}
+
+// Fits says whether a path of that round trip can be the one that was measured.
+func (r Resume) Fits(rtt time.Duration) bool {
+	return float64(rtt) >= crRTTLow*float64(r.MinRTT) && float64(rtt) <= crRTTHigh*float64(r.MinRTT)
 }
 
 type crState uint8
@@ -54,7 +64,9 @@ type careful struct {
 	sent     float64   // bytes sent unvalidated
 	fate     phaseFate // what became of them
 	maxRTT   time.Duration
-	outcome  string // for Stats: "jumped", "retreated", "not used: ..."
+	from     uint64        // what had arrived by the jump's first report,
+	fromAt   time.Duration // and when, by the receiver's clock
+	outcome  string        // for Stats: "jumped", "retreated", "not used: ..."
 	jumpedAt time.Time
 }
 
@@ -65,7 +77,8 @@ const (
 	crExcessLoss   = 0.05
 	crPhase        = 4 // the fate bucket of packets sent unvalidated
 	crRetreatShare = 0.5
-	crCeiling      = 0.9 // a validated jump's startup ends at this share of the remembered rate
+	crJumpShare    = 0.75 // of the remembered rate: of half of it a megabyte took as long as with nothing remembered
+	crCeiling      = 0.9  // a validated jump's startup ends at this share of the remembered rate
 )
 
 func (b *Rate) crStart(r Resume) {
@@ -81,20 +94,19 @@ func (b *Rate) crCheck(now time.Time, waiting int) {
 	cr := &b.cr
 	switch cr.state {
 	case crRecon:
-		if b.minRTT == 0 || waiting <= b.initCwnd {
+		rtt := cmp.Or(b.minRTT, b.seed)
+		if rtt == 0 || waiting <= b.initCwnd {
 			return // no round trip yet, or no more to send than the start allows anyway
 		}
-		lo := time.Duration(float64(cr.hint.MinRTT) * crRTTLow)
-		hi := time.Duration(float64(cr.hint.MinRTT) * crRTTHigh)
-		if b.minRTT < lo || b.minRTT > hi {
+		if !cr.hint.Fits(rtt) {
 			cr.state, cr.outcome = crDone, "not used: the round trip differs"
 			return
 		}
-		if cr.hint.More && crRetreatShare*cr.hint.Bandwidth*b.minRTT.Seconds() < float64(b.initCwnd) {
+		if cr.hint.More && crJumpShare*cr.hint.Bandwidth*rtt.Seconds() < float64(b.initCwnd) {
 			cr.state, cr.outcome = crDone, "not used: any path is taken to carry as much"
 			return
 		}
-		b.jump(cr.hint, b.minRTT)
+		b.jump(cr.hint, rtt)
 		cr.state, cr.until, cr.jumpedAt, cr.outcome = crUnvalidated, now.Add(b.minRTT), now, "jumped"
 	case crUnvalidated:
 		if cr.sent == 0 {
@@ -126,9 +138,8 @@ func (b *Rate) crJudge() {
 		return
 	}
 	loss := cr.fate.lost / (cr.fate.lost + cr.fate.delivered)
-	queue := b.minRTT > 0 && cr.maxRTT > time.Duration(float64(b.minRTT)*crQueueRTT)+10*time.Millisecond
 	usual := max(cr.hint.Loss, cr.hint.Seen)
-	if loss > usual+max(crExcessLoss, usual/2) || queue {
+	if loss > usual+max(crExcessLoss, usual/2) || b.crQueued() {
 		b.retreat(crRetreatShare * cr.fate.delivered / max(cr.until.Sub(cr.jumpedAt), b.minRTT).Seconds())
 		cr.outcome = "retreated"
 	} else {
@@ -142,16 +153,37 @@ func (b *Rate) crJudge() {
 	cr.state = crDone
 }
 
-func (b *Rate) crRTT(rtt time.Duration) {
-	if b.cr.state == crUnvalidated || b.cr.state == crValidating {
-		b.cr.maxRTT = max(b.cr.maxRTT, rtt)
+// crReport takes a report on a jump: the round trip, and what has arrived in all by when, by the receiver's clock.
+// A queue that grew says that the path is full, and how fast it arrives is what the path carries: nothing is left to
+// find out. (Half of what had gone, by the time it took to go, was twice what a line of 20 Mbit/s carried that was
+// known for 80, and startup nearly three times that: its queue was full again with repairs.)
+func (b *Rate) crReport(out time.Duration, bytes uint64, at time.Duration) {
+	cr := &b.cr
+	if cr.state != crUnvalidated && cr.state != crValidating {
+		return
+	}
+	if cr.from == 0 {
+		cr.from, cr.fromAt = bytes, at
+	}
+	cr.maxRTT = max(cr.maxRTT, out)
+	if took := at - cr.fromAt; b.crQueued() && took > b.minRTT/4 {
+		if rate := float64(bytes-cr.from) / took.Seconds(); rate < b.bw.get()/fullGrowth {
+			b.bw = maxFilter{}
+			b.bw.update(b.bwRound, rate, 0)
+			b.filled, b.hold = true, false
+			cr.state, cr.outcome = crDone, "retreated"
+		}
 	}
 }
 
-// jump starts the controller at half the remembered rate, its random loss
+func (b *Rate) crQueued() bool {
+	return b.minRTT > 0 && b.cr.maxRTT > time.Duration(float64(b.minRTT)*crQueueRTT)+10*time.Millisecond
+}
+
+// jump starts the controller near the remembered rate, its random loss
 // made up for, pacing at that rate (gain 1) for the unvalidated round trip.
 func (b *Rate) jump(r Resume, rtt time.Duration) {
-	b.bw.update(b.bwRound, crRetreatShare*r.Bandwidth)
+	b.bw.update(b.bwRound, crJumpShare*r.Bandwidth, 0)
 	if b.minRTT == 0 || rtt < b.minRTT {
 		b.minRTT = rtt
 	}
@@ -174,7 +206,7 @@ func (b *Rate) resumeStartup(ceiling float64) {
 func (b *Rate) retreat(rate float64) {
 	b.bw = maxFilter{}
 	if rate > 0 {
-		b.bw.update(b.bwRound, rate)
+		b.bw.update(b.bwRound, rate, 0)
 	}
 	b.enterStartup()
 	b.fullBw, b.fullBwRounds, b.inflatedRound, b.filled, b.hold = 0, 0, 0, false, false

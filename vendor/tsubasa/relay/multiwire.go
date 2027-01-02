@@ -156,13 +156,23 @@ func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
 	m.all = append(m.all, pw)
 	m.mu.Unlock()
 	m.fan() // before the first is another
-	old := m.paths[path].Swap(pw)
+	m.tristate(m.paths[path].Swap(pw))
+	go m.read(pw)
+	return true
+}
+
+// move gives a path the wire of another, which has none from here on.
+func (m *multiWire) move(from, to uint8) { m.tristate(m.paths[to].Swap(m.paths[from].Swap(nil))) }
+
+// close takes a path's wire from it.
+func (m *multiWire) close(path uint8) { m.tristate(m.paths[path].Swap(nil)) }
+
+// tristate is for a wire that no path drives any more, nil if there was none.
+func (m *multiWire) tristate(old *pathWire) {
 	m.noteLooks()
-	go m.read(path, pw)
 	if old != nil {
 		time.AfterFunc(retiredFor, func() { m.drop(old) })
 	}
-	return true
 }
 
 func (m *multiWire) noteLooks() {
@@ -217,10 +227,10 @@ func (m *multiWire) fan() {
 	m.direct.Lock()
 	_ = first.w.SetReadDeadline(time.Time{})
 	m.direct.Unlock()
-	go m.read(0, first)
+	go m.read(first)
 }
 
-func (m *multiWire) read(path uint8, pw *pathWire) {
+func (m *multiWire) read(pw *pathWire) {
 	room := usualDatagram
 	for {
 		bp := multiReadPool.Get().(*[]byte)
@@ -250,7 +260,7 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 				_ = pw.w.SetReadDeadline(time.Time{})
 				continue
 			}
-			if path == 0 {
+			if m.paths[0].Load() == pw {
 				// The session's first path is where it was made, and where a client
 				// learns that its server has gone: its error is the wire's.
 				select {

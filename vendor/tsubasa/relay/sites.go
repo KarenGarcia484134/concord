@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/AFK-in-RL/tsubasa/internal/cc"
 	"github.com/AFK-in-RL/tsubasa/link"
 )
 
@@ -51,6 +52,7 @@ const (
 	siteBehind = time.Second     // how soon after a hello the cut begins, at the most
 	siteTries  = 3               // hellos in a name that a client was given before others get a turn
 	siteKept   = time.Minute * 5 // how long a hello is remembered
+	lineFor    = 24 * time.Hour  // and that a line has carried more than now
 )
 
 var siteLong = time.Minute / 2 // a silence behind an answered hello that lasts so long is no accident (tests shorten it)
@@ -80,8 +82,17 @@ type SitesKnown struct {
 	// Thirds is, by the address of a server that reads a handshake in thirds (crypto.CapThirds), the one
 	// that this machine sent from when datagrams as long as those last passed both ways.
 	Thirds map[string]string `json:"thirds,omitempty"`
-	Far    map[string]Far    `json:"far,omitempty"`  // how far flows get, by what kind they are (Config.kindTo)
-	Turn   int64             `json:"turn,omitempty"` // how far that ring may have been gone round, where that is ahead of the clock
+	Far    map[string]Far    `json:"far,omitempty"`   // how far flows get, by what kind they are (Config.kindTo)
+	Turn   int64             `json:"turn,omitempty"`  // how far the ring of ports may have been gone round, where that is ahead of the clock,
+	Order  uint64            `json:"order,omitempty"` // and what draws this machine's order of them, with the password
+	// Lines is what servers sent at to this machine, by lineName.
+	Lines map[string]Line `json:"lines,omitempty"`
+}
+
+// Line is what the way from a server carried, and when.
+type Line struct {
+	cc.Resume
+	At time.Time
 }
 
 // Far is how far flows of one kind get.
@@ -100,7 +111,7 @@ func (k SitesKnown) clone() SitesKnown {
 	for kind, f := range k.Far {
 		far[kind] = f.clone()
 	}
-	return SitesKnown{Cut: maps.Clone(k.Cut), Ports: maps.Clone(k.Ports), Thirds: maps.Clone(k.Thirds), Far: far, Turn: k.Turn}
+	return SitesKnown{Cut: maps.Clone(k.Cut), Ports: maps.Clone(k.Ports), Thirds: maps.Clone(k.Thirds), Far: far, Turn: k.Turn, Order: k.Order, Lines: maps.Clone(k.Lines)}
 }
 
 func (f Far) clone() Far {
@@ -129,6 +140,7 @@ type siteHello struct {
 	name     string
 	at       time.Time
 	answered bool
+	squashed bool // another that went at once with it won the race
 }
 
 // Know adds what an earlier run knew.
@@ -166,21 +178,26 @@ func (s *Sites) keepFar(kind string, f Far) {
 }
 
 // cut notes that a flow was, after n datagrams, that was begun at one time and fell silent at another. Of those that were there
-// already when the last one did nothing is noted: what ended that may have ended them. No name: one that was held to so few says
-// nothing of the one that it asked for, and of the count all the same.
+// already when the last one did nothing is noted: what ended that may have ended them; unless they got just as far as is the rule, for
+// then it is that, however many of them find out at once. No name: one that was held to so few says nothing of the one that it asked
+// for, and of the count all the same.
 //
 // One that is cut long before the others had the port of another before it, or its way to the server was shut; and one that got past there
 // met with something else. Both are outside the guard band, and say nothing of its site, nor of the count.
 func (s *Sites) cut(kind, name string, port uint16, n int, begun, fell time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.tries, name) // whatever ended that: it finds out no more
+	if name == byServer && n > 0 {
+		n += knockCopies // the network has counted those as well
+	}
 	f, at := s.farLocked(kind), atPort(name, port)
-	if f.At.After(begun) {
+	usual, rule := f.count()
+	early, past := rule && n < 2*link.Spends(usual), rule && n >= 2*usual
+	if f.At.After(begun) && (!rule || early || past) {
 		return
 	}
 	f.At = fell
-	usual, rule := f.count()
-	early, past := rule && n < 2*link.Spends(usual), rule && n >= 2*usual
 	if n > 0 && !past && (!early || name == "") {
 		f.Cuts = append(f.Cuts, n)
 		f.Cuts = f.Cuts[max(len(f.Cuts)-cutsKept, 0):]
@@ -189,7 +206,7 @@ func (s *Sites) cut(kind, name string, port uint16, n int, begun, fell time.Time
 	_, on := f.On[at]
 	switch {
 	case name == "" || n >= flowGoesOn || past:
-	case !again && (early || on): // once it may be so with any: it is asked for again
+	case !again && (early || on || name == byServer): // once it may be so with any: it is asked for again
 		if s.odd == nil {
 			s.odd = make(map[string]time.Time)
 		}
@@ -199,22 +216,27 @@ func (s *Sites) cut(kind, name string, port uint16, n int, begun, fell time.Time
 		if f.Off == nil {
 			f.Off = make(map[string]time.Time)
 		}
-		if f.Off[at] = fell; early {
+		switch f.Off[at] = fell; {
+		case early:
 			f.Off[at] = fell.Add(fell.Sub(since) - siteCutFor) // and then after as long as it has been so
-		} else {
+		case name == byServer:
+			f.Off[at] = fell.Add(min(fell.Sub(since), knockAgain) - knockAgain) // as in untried
+		default:
 			delete(s.odd, kind+at)
-			delete(s.tries, name)
 		}
 	}
 	s.keepFar(kind, f)
 }
 
-// goesOn notes that one went on past where another was cut, which was an accident then, unless that is a rule: it says which.
+// goesOn notes that one went on past where another was cut, which was an accident then, unless that is a rule: it says which. One that the
+// server began says nothing of those that were not.
 func (s *Sites) goesOn(kind, name string, port uint16) (rule bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.farLocked(kind)
-	if _, rule = f.count(); !rule {
+	if _, rule = f.count(); name == byServer {
+		rule = true // one cut was enough to try that, and that it goes on is no sign that the cut was an accident
+	} else if !rule {
 		f.Cuts = nil
 	}
 	if f.On == nil {
@@ -261,6 +283,9 @@ func givenNames(given string) []string {
 // said is a site as the log has it. One that the client was given is not named there: logs are shown around, and a name that
 // gets through does so for as long as few know of it.
 func (c Config) said(site string) string {
+	if site == byServer {
+		return "the server to begin it"
+	}
 	if i := slices.Index(givenNames(c.LookName), site); i >= 0 {
 		return fmt.Sprintf("site %d of those given", i+1)
 	}
@@ -342,6 +367,21 @@ func (s *Sites) answered(to netip.AddrPort, name string) {
 	}
 }
 
+// squash has the hello that won the race stand for all that went at once with it, from began on: nothing more goes on the
+// others' flows, and what falls silent later is not laid to them.
+func (s *Sites) squash(won string, began time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hellos {
+		if h := &s.hellos[i]; h.name != won && !h.at.Before(began) {
+			h.squashed = true
+		}
+	}
+}
+
 // behind is the name whose hello went to a place just before the time from which on nothing sent
 // there arrives; "" for none. arrived is when the last went that did, the zero time for nothing.
 // A hello that has begun the cut is answered itself, as a rule; those after it are not.
@@ -349,7 +389,7 @@ func (s *Sites) behind(to netip.AddrPort, arrived, since time.Time) (name string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, h := range s.hellos { // in the order they went
-		if h.to != to || h.at.After(since) || h.at.Before(arrived.Add(-siteBehind)) {
+		if h.squashed || h.to != to || h.at.After(since) || h.at.Before(arrived.Add(-siteBehind)) {
 			continue
 		}
 		if h.answered || name == "" {
@@ -402,7 +442,7 @@ func (c Config) refuse(name string) {
 
 // siteName is the site that the next hello asks for.
 func (c Config) siteName() string {
-	if c.site != "" {
+	if c.site != "" && c.site != byServer {
 		return c.site
 	}
 	return c.Sites.names(c.LookName, c.PSK, c.to, 0)[0]
@@ -466,6 +506,43 @@ func (s *Sites) passes(server netip.Addr, from net.IP) {
 	default:
 		s.known.Thirds[at] = is
 	}
+	s.changed()
+}
+
+// lineName names the way from a server to this machine at from: another network has another address here.
+func lineName(server netip.Addr, from net.IP, underTCP bool) string {
+	return fmt.Sprintf("%v %v %v", server, from, underTCP)
+}
+
+// line is what is known of it, nil for nothing.
+func (s *Sites) line(server netip.Addr, from net.IP, underTCP bool) *cc.Resume {
+	if s == nil || from == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.known.Lines[lineName(server, from, underTCP)]; ok {
+		return &l.Resume
+	}
+	return nil
+}
+
+// carries notes it: of a day the most, near enough, for what a line carries in its worst hour is little to begin by. (Another
+// network can give this machine the same address: its line has another round trip.)
+func (s *Sites) carries(server netip.Addr, from net.IP, underTCP bool, r cc.Resume) {
+	if s == nil || from == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at := lineName(server, from, underTCP)
+	if was, ok := s.known.Lines[at]; ok && was.Fits(r.MinRTT) && r.Bandwidth < 1.5*was.Bandwidth && time.Since(was.At) < lineFor {
+		return
+	}
+	if s.known.Lines == nil || len(s.known.Lines) > 256 {
+		s.known.Lines = make(map[string]Line)
+	}
+	s.known.Lines[at] = Line{r, time.Now()}
 	s.changed()
 }
 

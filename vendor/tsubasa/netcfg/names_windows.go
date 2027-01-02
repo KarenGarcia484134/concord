@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/netip"
 	"runtime"
+	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -31,7 +33,7 @@ const (
 // try a name without a dot with it; the zero server undoes it.
 func SetNames(tunName, suffix string, server netip.Addr) error {
 	if !server.IsValid() {
-		_ = searchUnder(tunName, "")
+		_ = searchUnder(tunName, func() { searched.mesh = "" })
 		err := registry.DeleteKey(registry.LOCAL_MACHINE, nrptOurs)
 		if errors.Is(err, registry.ErrNotExist) {
 			return nil
@@ -56,7 +58,7 @@ func SetNames(tunName, suffix string, server netip.Addr) error {
 		k.SetStringValue("GenericDNSServers", server.String()),
 		k.SetDWordValue("ConfigOptions", nrptOverride),
 		k.Close(),
-		searchUnder(tunName, suffix))
+		searchUnder(tunName, func() { searched.mesh = suffix }))
 }
 
 // dnsSettings is DNS_INTERFACE_SETTINGS.
@@ -75,10 +77,24 @@ type dnsSettings struct {
 
 const dnsSettingSearchList = 4 // DNS_SETTING_SEARCHLIST
 
-// searchUnder has Windows try a name without a dot with suffix behind it, for as long as
-// the adapter named tun is there; "" undoes it.
-func searchUnder(tun, suffix string) error {
-	list, err := windows.UTF16PtrFromString(suffix)
+// searched is what Windows tries a name without a dot under in the tunnel: that of a network of the owner's machines, and
+// those of the networks that the machine is in, with a comma between them (AsksOnlyHere).
+var searched struct {
+	sync.Mutex
+	mesh, near string
+}
+
+// searchUnder does what set says, for as long as the adapter named tun is there.
+func searchUnder(tun string, set func()) error {
+	searched.Lock()
+	defer searched.Unlock()
+	was := searched.mesh + "," + searched.near
+	set()
+	is := searched.mesh + "," + searched.near
+	if is == was {
+		return nil
+	}
+	list, err := windows.UTF16PtrFromString(strings.Trim(is, ","))
 	if err != nil {
 		return err
 	}
@@ -111,30 +127,21 @@ func interfaceDNS(name, tun string, s *dnsSettings) error {
 }
 
 // adapterGUID is how the system knows the adapter named tun.
-func adapterGUID(tun string) (windows.GUID, error) {
-	size := uint32(16 << 10)
-	for range 3 {
-		buf := make([]byte, size)
-		aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
-		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC,
-			windows.GAA_FLAG_SKIP_UNICAST|windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST|windows.GAA_FLAG_SKIP_DNS_SERVER, 0, aa, &size)
-		if err == windows.ERROR_BUFFER_OVERFLOW {
-			continue
+func adapterGUID(tun string) (id windows.GUID, err error) {
+	is := fmt.Errorf("netcfg: there is no adapter named %q", tun)
+	err = adapters(windows.GAA_FLAG_SKIP_DNS_SERVER, func(aa *windows.IpAdapterAddresses) bool {
+		if windows.UTF16PtrToString(aa.FriendlyName) != tun {
+			return false
 		}
-		if err != nil {
-			return windows.GUID{}, err
-		}
-		for ; aa != nil; aa = aa.Next {
-			if windows.UTF16PtrToString(aa.FriendlyName) == tun {
-				return windows.GUIDFromString(windows.BytePtrToString(aa.AdapterName))
-			}
-		}
-		break
-	}
-	return windows.GUID{}, fmt.Errorf("netcfg: there is no adapter named %q", tun)
+		id, is = windows.GUIDFromString(windows.BytePtrToString(aa.AdapterName))
+		return true
+	})
+	return id, errors.Join(err, is)
 }
 
-// flushDNS has Windows forget the answers it holds: that there is no such name, say.
+// ForgetNames has the system forget the answers it holds: that there is no such name, say.
+func ForgetNames() { flushDNS() }
+
 func flushDNS() {
 	if p := windows.NewLazySystemDLL("dnsapi.dll").NewProc("DnsFlushResolverCache"); p.Find() == nil {
 		_, _, _ = p.Call()

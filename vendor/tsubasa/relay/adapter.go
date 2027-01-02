@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/checksum"
 	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/netstack"
 )
@@ -262,7 +263,7 @@ func (x *Mesh) sendWhole(to mesh.ID, src netip.Addr, pkt []byte) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if me := x.m.Inside(x.m.Self()); src == x.Adapter.Addr {
-		readdress(pkt[12:16], me, pkt)
+		checksum.Readdress(pkt, src, me)
 	}
 	w := x.whole[to]
 	if w == nil {
@@ -360,7 +361,7 @@ func (x *Mesh) tookWhole(from mesh.ID, pkt []byte) {
 		return
 	}
 	if dst == me {
-		readdress(pkt[16:20], x.Adapter.Addr, pkt)
+		checksum.Readdress(pkt, me, x.Adapter.Addr)
 	}
 	_ = x.Adapter.Write(pkt)
 }
@@ -386,20 +387,4 @@ func (w *wholes) answers(pkt []byte) bool {
 		return of[9] != 6 && of[9] != 17 && (of[9] != 1 || len(of) > at && of[at] == 8)
 	}
 	return false
-}
-
-// readdress puts an address in the place of one in an IPv4 packet's header, and has the
-// header's checksum follow (RFC 1624). In a packet that is of neither TCP nor UDP
-// nothing else covers it.
-func readdress(at []byte, a netip.Addr, pkt []byte) {
-	b := a.As4()
-	sum := uint32(^binary.BigEndian.Uint16(pkt[10:]))
-	for i := 0; i < 4; i += 2 {
-		sum += uint32(^binary.BigEndian.Uint16(at[i:])) + uint32(binary.BigEndian.Uint16(b[i:]))
-	}
-	for sum > 0xffff {
-		sum = sum&0xffff + sum>>16
-	}
-	copy(at, b[:])
-	binary.BigEndian.PutUint16(pkt[10:], ^uint16(sum))
 }

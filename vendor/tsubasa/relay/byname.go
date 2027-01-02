@@ -149,7 +149,11 @@ func (c *Client) OpenNamed(resolver netip.AddrPort, addr string) (net.Conn, erro
 	if !c.NamesAvailable() {
 		return nil, ErrNoStreams
 	}
-	return c.open(namedPrefix + resolver.String() + "/" + addr)
+	return c.open(atResolver(resolver, addr), false)
+}
+
+func atResolver(resolver netip.AddrPort, addr string) string {
+	return namedPrefix + resolver.String() + "/" + addr
 }
 
 // NoAddress says whether err is a stream's that was opened by a name which has no address on

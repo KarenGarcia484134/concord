@@ -20,11 +20,12 @@ import (
 type lookFlow struct {
 	flowState
 
-	cur  atomic.Pointer[lookConn]
-	last atomic.Int64  // when something last crossed it, unix nanoseconds; 0: it is over
-	born atomic.Int64  // when it was opened
-	got  chan struct{} // closed by the first answer to a hello
-	once sync.Once
+	cur   atomic.Pointer[lookConn]
+	last  atomic.Int64  // when something last crossed it, unix nanoseconds; 0: it is over
+	born  atomic.Int64  // when it was opened
+	stays atomic.Bool   // it outlasts a longer silence (flowStays)
+	got   chan struct{} // closed by the first answer to a hello
+	once  sync.Once
 
 	deadline time.Time // for reads
 	closed   bool
@@ -61,8 +62,9 @@ func (c Config) lookFlow(wc wireConn, to *net.UDPAddr, l *link.Link, path uint8)
 	c.oneKey = !l.PeerAnnounced(crypto.CapTwoKeys)
 	f := &lookFlow{flowState: flowState{cfg: c, to: to, link: l, path: path}, got: make(chan struct{})}
 	if wc == nil {
-		return f, f.begin()
+		return f, f.begin(true)
 	}
+	f.used, f.cfg.knocks = true, c.canKnock(l, wc, to)
 	f.cur.Store(&lookConn{shapedWire: shapedWire{whole(wc), c.shaper(nil, l.Has(crypto.Cap312))}})
 	f.last.Store(time.Now().UnixNano())
 	f.born.Store(f.last.Load())
@@ -102,6 +104,9 @@ func (f *lookFlow) left() time.Duration {
 	if silent < -time.Second {
 		return 0
 	}
+	if f.stays.Load() {
+		return flowStays - silent
+	}
 	return flowOver - silent
 }
 
@@ -120,8 +125,9 @@ func (f *lookFlow) crossed() bool {
 // end has the next that goes out open another flow.
 func (f *lookFlow) end() { f.last.Store(0) }
 
-// begin opens a flow, in the place of the one there was. Caller holds f.mu, or nobody else has f.
-func (f *lookFlow) begin() error {
+// begin opens a flow, in the place of the one there was. With ask the server may be asked to begin it, which takes a round trip and a
+// flow that carries the word: one that comes back has neither. Caller holds f.mu, or, with ask, nobody else has f.
+func (f *lookFlow) begin(ask bool) error {
 	if f.link.Left() {
 		return net.ErrClosed
 	}
@@ -135,8 +141,19 @@ func (f *lookFlow) begin() error {
 		from = udp.LocalAddr().(*net.UDPAddr).IP
 	}
 	f.cfg.to, f.cfg.kind = placeAt(f.to), f.cfg.kindTo(placeAt(f.to).Addr(), from)
-	f.cfg.choice = f.cfg.chooseOn(f.link, f.path)
-	hello, flight, err := f.cfg.hello(&crypto.PathJoin{SID: f.link.ID(), Path: f.path, Back: true}, true)
+	f.cfg.knocks = f.cfg.canKnock(f.link, wc, f.to)
+	by, is := f.cfg, f.cfg.knows(0).roleOf(f.link, f.path)
+	by.knocks = by.knocks && ask
+	f.cfg.choice = by.chooseOn(f.link, f.path, is)
+	if f.cfg.site == byServer && !f.cfg.knockFirst(f.link, wc, f.to) {
+		f.cfg.untried(false)
+		by.knocks = false
+		f.cfg.choice = by.chooseOn(f.link, f.path, is)
+	}
+	f.stays.Store(f.cfg.site == byServer)
+	f.cfg.shun = ""
+	hello, flight, err := f.cfg.hello(&crypto.PathJoin{SID: f.link.ID(), Path: f.path, Back: true, Other: f.cfg.other}, true)
+	f.cfg.other = false
 	if err == nil {
 		c.hello, c.s = hello, hello.Shaper()
 		if f.link.Has(crypto.Cap312) {
@@ -185,7 +202,9 @@ func (f *lookFlow) sendAgain(c *lookConn) {
 // answered has what goes out on c from here on go as on a connection made. Caller holds f.mu.
 func (f *lookFlow) answered(c *lookConn) {
 	c.hello = nil
-	f.waiting.Store(false)
+	if f.waiting.Store(false); f.used && f.cfg.trial > 0 {
+		f.lends()
+	}
 	for _, p := range c.held {
 		_, _ = c.Write(p)
 	}
@@ -204,7 +223,7 @@ func (f *lookFlow) hear(c *lookConn, d []byte) {
 		return
 	}
 	if sess != nil {
-		f.cfg.Sites.answered(f.cfg.to, f.cfg.site)
+		f.cfg.Sites.answered(f.cfg.to, f.cfg.siteName())
 		defer f.once.Do(func() { close(f.got) })
 	}
 	if second, err := c.hello.SecondFlight(); err == nil {
@@ -220,7 +239,7 @@ func (f *lookFlow) hear(c *lookConn, d []byte) {
 // comeBack opens another flow, and says on it first how things stand, as a browser says how it is
 // set. Caller holds f.mu.
 func (f *lookFlow) comeBack() error {
-	if err := f.begin(); err != nil {
+	if err := f.begin(false); err != nil {
 		return err
 	}
 	f.link.PathBack(f.path)

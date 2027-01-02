@@ -22,11 +22,10 @@ packet capture or a failing test is the best report there is.
   machine drive it, or that leaves traffic outside the tunnel that the
   configuration says goes inside.
 
-`THREAT-MODEL.md` lists what the design defends and what it knowingly does
-not; a report that one of the stated defences does not hold is exactly what
-this file is for. `PROTOCOL.md` specifies the wire, for reviewing the
-cryptography without reading the code. Neither has been reviewed by anyone
-outside the project: reviews are welcome, public or private.
+`THREAT-MODEL.md` lists what the design defends; a report that one of the
+stated defences does not hold is exactly what this file is for. `PROTOCOL.md`
+specifies the wire, so that the cryptography can be reviewed without reading
+the code. Reviews are welcome, public or private.
 
 ## What to expect
 

@@ -133,6 +133,9 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 	if c.FEC.Enabled {
 		caps |= crypto.CapAlong
 	}
+	if !c.Knock {
+		caps &^= crypto.CapKnock
+	}
 	return caps &^ c.without
 }
 

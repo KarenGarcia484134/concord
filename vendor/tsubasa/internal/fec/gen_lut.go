@@ -90,7 +90,7 @@ TEXT ·lutFill(SB), NOSPLIT, $0-40
 		in := inputs[i]
 		w("MOVQ $%d, CX\nfill%d:", n, in)
 		for s := range in {
-			w("MOVQ %d(SI), R%d\n\tMOVQ %[1]d(BX), R13\n\tPREFETCHT0 (R13)(R14*1)\n\tPREFETCHT0 %d(R13)(R14*1)", 8*s, 8+s, beat-1)
+			w("MOVQ %d(SI), R%d\n\tMOVQ %[1]d(BX), R13\n\tPREFETCHT0 (R13)(R14*1)\n\tPREFETCHT0 %[3]d(R13)(R14*1)", 8*s, 8+s, beat-1)
 		}
 		for half := 0; half < beat; half += 32 {
 			at := func(sum int) string { return fmt.Sprintf("%d(DI)", beat*sum+half) }

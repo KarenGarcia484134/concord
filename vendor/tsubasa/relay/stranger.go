@@ -18,9 +18,17 @@ func SetupHost(conn packetWire, cfg *Config) (undo func()) {
 		tcp = fakes[0].ports() // the others are of another family
 	}
 	at, _ := conn.LocalAddr().(*net.UDPAddr)
-	rules := netcfg.SetupServer(ports, tcp, cfg != nil && len(ports) == 1 && at != nil && at.IP.IsUnspecified())
+	lends := cfg != nil && len(ports) == 1 && at != nil && at.IP.IsUnspecified()
+	var lent []uint16
+	if lends {
+		if len(cfg.Spare) == 0 {
+			cfg.Spare = SparePorts()
+		}
+		lent = cfg.Spare
+	}
+	rules := netcfg.SetupServer(ports, tcp, lends, lent)
 	if cfg != nil {
-		cfg.FreePorts = rules.ByFreePort()
+		cfg.FreePorts, cfg.ByLent = rules.ByFreePort(), rules.ByLent
 	}
 	return rules.Undo
 }

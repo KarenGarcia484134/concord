@@ -21,6 +21,7 @@ import (
 // in the rain now and then: it counts against the speed when it happens again.
 type haste struct {
 	rate  float64 // bytes a second that came through; 0: nothing is known
+	hint  float64 // but for what an earlier session had here, if that is more than the first goes at anyway
 	held  bool    // more did not: it is tried again after so many bursts that came through at rate
 	after int     // how many
 	well  int     // and how many have
@@ -59,10 +60,14 @@ const (
 // begin begins a burst on a path whose account would send at rate. first is how fast one
 // goes when nothing is known.
 func (h *haste) begin(rate, first float64, now time.Time) {
-	*h = haste{rate: h.rate, held: h.held, after: h.after, well: h.well, ill: h.ill, again: h.again, past: h.past, on: true, at: now, queue: -1}
+	*h = haste{rate: h.rate, hint: h.hint, held: h.held, after: h.after, well: h.well, ill: h.ill, again: h.again, past: h.past, on: true, at: now, queue: -1}
 	switch h.pace = h.rate; {
 	case h.rate == 0:
-		h.pace = max(rate, first)
+		if h.pace = max(rate, first); h.hint > h.pace {
+			h.pace = h.hint
+		} else {
+			h.hint = 0
+		}
 	case h.again > 0:
 		h.pace, h.more = h.again, true
 	case !h.held:
@@ -134,7 +139,13 @@ func (h *haste) judge(v *cc.View) {
 	if h.ill++; whole {
 		h.ill = 0
 	}
+	known := h.hint > 0 && whole
+	h.hint = 0
 	switch {
+	case known: // the path is as it was, and that is about all it takes
+		h.held, h.after = true, 1
+		h.set(came)
+		h.well = 1
 	case !h.held && whole:
 		if h.again = 0; !brief {
 			h.rate = came

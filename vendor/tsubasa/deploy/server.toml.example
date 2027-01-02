@@ -1,22 +1,38 @@
-# server.toml — tsubasa-server settings as a file instead of a flag string.
-# Keys are exactly the flag names (run `tsubasa-server -h`); a config file is
-# just "the flags, in a file". CLI flags override the file.
+# /etc/tsubasa/server.toml: tsubasa-server, for one application's UDP (docs/udp.md)
+#
+# Every setting there is. The first three are what it needs, with a password beside them. The rest is off, for a line
+# that begins with # does nothing: take the # away to use it.
+#
 #   tsubasa-server -config /etc/tsubasa/server.toml
-# The same flat style works for tsubasa-middle and tsubasa-tun (their own flags).
-# chmod 600 if you put the password here — prefer the TSUBASA_PASSWORD env.
+#
+# Each setting is also an option of the command, and tsubasa-server -h says more about it. tsubasa-client,
+# tsubasa-middle and tsubasa-tun take a file of their own in the same way.
 
-# password = "a long random secret"   # prefer TSUBASA_PASSWORD env
-listen      = ":15300"
-upstream    = "127.0.0.1:51820"
-fec         = true
-fec-gen     = 16            # this and the next three: for clients of 312 or before
-fec-min     = 0             # repairs to a group, however little the path loses
-fec-target  = 0.001
-harq        = true
-cc          = false
-# Whoever is not a client of yours finds the site that the clients' looks ask
-# for, once one has. This fixes the site, from the start on:
-# look-site   = "www.example.org:443"   # a real site that speaks HTTP/3
-workers     = 2
-idle        = "2m"
-policy      = "auto"
+listen = ":15300"               # the UDP port, or several, ":15300-15307": open it in your provider's firewall
+upstream = "127.0.0.1:51820"    # the application; here a WireGuard server
+fec = true                      # rebuild lost packets (default false)
+
+# password = "a long random secret"  # or TSUBASA_PASSWORD in the environment
+# transport = "auto"                 # answer as TCP as well: open the port for TCP too (default "udp")
+# look-site = "www.example.org:443"  # the website that strangers find here (default: the one the clients ask for)
+# obfs-prefix = "none"               # how each packet begins: "none" or "tls" (default: what suits the line)
+# idle = "10m"                       # how long a client may say nothing before it is let go (default "2m")
+# workers = 2                        # processor cores that receive (Linux; default 1)
+# firewall = false                   # do not touch this machine's firewall (default true)
+# knock = false                      # do not begin connections for clients whose network cuts theirs (default true)
+# v = true                           # say more in the log (default false)
+
+# Leave these as they are unless you know why:
+# mtu = 1400                    # the largest datagram on the line, in bytes (default 1452)
+# window = "340-560"            # packet sizes to avoid (default "auto": found out)
+# policy = "split"              # how to avoid them: "split" sends shorter packets, "padup" longer ones (default "auto")
+# reorder = false               # leave packets in the order in which they arrive (default true)
+# reorder-hold = "60ms"         # how long to wait for a missing packet (default "40ms")
+# reorder-depth = 512           # how many packets to hold behind it (default 256)
+# cc = true                     # an experiment: send at the speed measured; needs cc at the client (default false)
+
+# For clients of version 312 or older; newer ones find out for themselves:
+# fec-gen = 32                  # how many packets a repair is of (default 16)
+# fec-min = 1                   # how many repairs these have at least (default 0)
+# fec-target = 0.01             # the share of packets that may stay lost (default 0.001)
+# harq = false                  # do not ask for what could not be rebuilt (default true)

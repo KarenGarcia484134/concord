@@ -252,12 +252,13 @@ func (m *Map) tidy(now time.Time) {
 	for _, n := range m.nodes {
 		first = first && (n.cert.Can&(Admit|Invited|Revoked) != Admit || n.cert.Rank >= me.cert.Rank)
 	}
+	again := func(w word) bool { return w.n < uint32(now.Unix()) } // its last word on one, which does not hold: once a second is enough
 	for _, i := range m.sorted() {
 		if i.cert.Can&(Invited|Revoked) != Invited || i.cert.Rank <= me.cert.Rank || i.cert.By != m.self && !(first && i.cert.By == ID{}) {
 			continue
 		}
 		for _, n := range m.sorted() {
-			if w, its := n.by[i.id]; its && n.in && n.cert.By == i.id {
+			if w, its := n.by[i.id]; its && n.in && n.cert.By == i.id && again(n.by[m.self]) {
 				c := n.cert
 				c.Can = w.cert.Can & i.cert.Can &^ Invited
 				if len(c.At) == 0 {
@@ -266,7 +267,7 @@ func (m *Map) tidy(now time.Time) {
 				_ = m.Change(c, nil, now)
 			}
 		}
-		if m.ended(i.id, now) {
+		if w := i.by[m.self]; m.ended(i.id, now) && (w.cert.Can&Revoked == 0 || again(w)) {
 			_ = m.Change(Cert{Key: i.cert.Key, Name: i.cert.Name, Can: Invited | Revoked}, nil, now)
 		}
 	}

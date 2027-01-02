@@ -389,6 +389,63 @@ func TestRepairsAreTheFieldsSums(t *testing.T) {
 	})
 }
 
+// Repairs from 48 or more sources, with enough destinations at once to exercise
+// the LUT kernel across padded words, full words with remainders, multiple
+// words, non-contiguous lengths, and laid-out blocks.
+func TestRepairsManySources(t *testing.T) {
+	rng := rand.New(rand.NewSource(19))
+	cases := []struct {
+		k    int
+		lens []int
+		n    int
+	}{
+		{48, []int{1302}, 16},
+		{65, []int{1302}, 17},
+		{112, []int{130}, 16},
+		{72, []int{1302, 1302, 40}, 16},
+		{50, []int{100, 101, 102, 103}, 16},
+	}
+	for _, tc := range cases {
+		src := make([][]byte, tc.k)
+		for i := range src {
+			b := make([]byte, 1400)
+			rng.Read(b)
+			src[i] = b[:tc.lens[i%len(tc.lens)]]
+		}
+		e := symbolSize(src)
+		syms := padded(src, e)
+		wantEnc := make([][]byte, tc.n)
+		wantBlk := make([][]byte, tc.n)
+		for i := 0; i < tc.n; i++ {
+			wantEnc[i] = make([]byte, e)
+			fe := coeffsFor(RepairSeed(7, 3+i), tc.k, true)
+			wantBlk[i] = make([]byte, e)
+			fb := coeffsFor(RepairSeed(0, 3+i), tc.k, true)
+			for j, sym := range syms {
+				for x, v := range sym {
+					wantEnc[i][x] ^= product(fe[j], v)
+					wantBlk[i][x] ^= product(fb[j], v)
+				}
+			}
+		}
+		with(t, func(name string) {
+			_, coded := encodeRepairs(7, 3, tc.n, src, e, true)
+			for i, c := range coded {
+				if !bytes.Equal(c, wantEnc[i]) {
+					t.Fatalf("%s encodeRepairs, %d sources of %v bytes: repair %d of %d differs", name, tc.k, tc.lens, i, tc.n)
+				}
+			}
+			blk := NewBlock(src)
+			defer blk.Release()
+			for i, r := range blk.Repairs(3, tc.n) {
+				if !bytes.Equal(r.Coded, wantBlk[i]) {
+					t.Fatalf("%s Block.Repairs, %d sources of %v bytes: repair %d of %d differs", name, tc.k, tc.lens, i, tc.n)
+				}
+			}
+		})
+	}
+}
+
 // coeffsFor returns the coefficient row of a repair under either scheme.
 func coeffsFor(seed uint32, n int, mixed bool) []byte {
 	out := make([]byte, n)

@@ -22,6 +22,7 @@ type Stream struct {
 	c     *Conn
 	id    uint64
 	local bool // this end opened it
+	last  bool // it goes after the others (Conn.ready): since it was opened, or that was heard of
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -36,7 +37,8 @@ type Stream struct {
 	sendQ       byteQueue
 	sendNext    uint64
 	lately      uint64 // bytes sent, halved for each round trip since: the sending loop's own (Conn.ready)
-	answer      uint64 // bytes sent since the far end last said something on it, less what a sixteenth of the path takes meanwhile (Conn.waited)
+	answer      uint64 // bytes sent since the far end last said something on it, less a sixteenth of the path's worth for each round trip in which it ran dry (Conn.waited)
+	more, dry   bool   // it had more to send than went in the last turn; it had not in one of this round trip
 	unacked     uint64
 	writeClosed bool
 	finSent     bool
@@ -93,6 +95,12 @@ func newStream(c *Conn, id uint64, addr string, local bool) *Stream {
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
+
+// lastPrefix stands before the address of a stream that goes last, for the far end to have it go so as well. No host is named so.
+const lastPrefix = "last/"
+
+// goesAhead says whether what it sends next goes before what another has: that has sent more than twice as much lately.
+func (s *Stream) goesAhead() bool { return !s.last && s.lately*2 < s.c.busiest }
 
 // Addr is where the stream's opener asked to go.
 func (s *Stream) Addr() string {
@@ -165,6 +173,14 @@ func (s *Stream) room() int {
 		return 0
 	}
 	return int(s.c.share.Load()) - s.sendQ.len()
+}
+
+// wakeWriter wakes who waits for room once half of the stream's share is free. s.mu is held.
+func (s *Stream) wakeWriter(share int) {
+	if s.waits && s.sendQ.len() <= share/2 && s.room() > 0 {
+		s.waits = false
+		s.cond.Broadcast()
+	}
 }
 
 // Read reads what has arrived in order; io.EOF once the peer's FIN is reached.
@@ -254,6 +270,7 @@ func (s *Stream) Reset(code byte) {
 		s.err = ErrReset
 	}
 	s.fragments = nil
+	s.fragments = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	s.c.signal()
@@ -269,7 +286,6 @@ func (s *Stream) Cut() {
 	if s.err == nil {
 		s.err = ErrReset
 	}
-	s.fragments = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	s.c.signal()

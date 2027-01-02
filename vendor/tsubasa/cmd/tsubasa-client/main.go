@@ -49,6 +49,7 @@ func main() {
 	obfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record's header under TCP headers. The other end reads either; with -autotune the client tries both")
 	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux or macOS as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable); auto is UDP, and faketcp where it is counted to deliver more: the server has to listen with auto too.")
 	paths := flag.Int("paths", 1, "sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path")
+	knock := flag.Bool("knock", true, "under a look, where the network cuts flows that are begun here after a few datagrams, has the server begin them, if that helps: some let those be. Needs -renew-flows, and a server that does it as well")
 	renewFlows := flag.Bool("renew-flows", true, "when the network ends a flow to the server -- forgets it, or lets it have a few datagrams and then none -- go on by another, in the same session, and keep how far flows get, so that the next asks for a site whose go on. Under a look only. Off, the session is made anew then")
 	reorder := flag.Bool("reorder", true, "resequence received DATA so path reordering does not false-trigger retransmits in an inner TCP tunnel")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
@@ -112,6 +113,7 @@ func main() {
 	}
 
 	cfg := relay.Config{
+		Knock:       *knock,
 		PSK:         crypto.DerivePSK(pw),
 		Win:         win,
 		MaxWire:     *mtu,

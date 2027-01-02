@@ -36,7 +36,9 @@ package conf
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -292,6 +294,24 @@ func (d *Doc) IsArray(key string) bool { return d.array[key] }
 
 // Keys returns every key seen, in first-seen order (for unknown-key warnings).
 func (d *Doc) Keys() []string { return append([]string(nil), d.order...) }
+
+// With is d with other values for some of its keys. One that is given none is taken out.
+func (d *Doc) With(vals map[string][]string) *Doc {
+	out := &Doc{maps.Clone(d.vals), maps.Clone(d.array), slices.Clone(d.order)}
+	for key, v := range vals {
+		if v != nil {
+			if !d.Has(key) {
+				out.order = append(out.order, key)
+			}
+			out.vals[key] = v
+			continue
+		}
+		delete(out.vals, key)
+		delete(out.array, key)
+		out.order = slices.DeleteFunc(out.order, func(k string) bool { return k == key })
+	}
+	return out
+}
 
 // Str returns the string value of key, or def if unset.
 func (d *Doc) Str(key, def string) string {

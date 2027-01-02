@@ -47,8 +47,12 @@ func mssIn(mtu int, ip netip.Addr) uint32 {
 // (1452 bytes over UDP, and 20 less over IPv6), so that a transfer goes in whole segments, as any does.
 func serverMSS(ip netip.Addr) uint32 { return mssTo(ip) - 20 }
 
-// againMost is the most in a segment of what is sent again where a longer one may be what does not pass.
-const againMost = 1400
+// What is sent again goes in shorter segments as well, where a longer one may be what does not pass: in such as every way takes
+// that IPv6 goes by; and an answer in those of 1400 bytes, for a client up to 314.67 reads the first segment alone.
+const (
+	againMost  = 1400
+	againLeast = 1280 - ipv6HdrLen - tcpHdrLen
+)
 
 // whole is n down to a multiple of unit.
 func whole(n, unit uint32) uint32 { return n / unit * unit }

@@ -58,6 +58,9 @@ func (c *Client) beside(server *net.UDPAddr, at netip.AddrPort) netip.AddrPort {
 		return netip.AddrPort{}
 	}
 	others := slices.DeleteFunc(slices.Concat(p.places, p.spare), func(a netip.AddrPort) bool { return a == at })
+	if len(others) == 0 {
+		return netip.AddrPort{} // it is given one port alone
+	}
 	p.turn++
 	return others[(p.turn-1)%len(others)]
 }
@@ -97,7 +100,7 @@ func (c *Client) planLocked(server *net.UDPAddr, ports []uint16, spare ...uint16
 	places, own := c.cfg().places(server, ports), c.cfg().ports()
 	if own != nil {
 		spare = nil
-	} else if len(places)+len(spare) < 2 {
+	} else if len(places) == 0 || len(places)+len(spare) < 2 {
 		delete(c.dial, server.String())
 		return nil
 	}

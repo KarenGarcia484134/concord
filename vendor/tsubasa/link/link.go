@@ -90,7 +90,9 @@ const (
 	EventHave                       // the digest of all the peer holds of it is another (Had)
 	EventVia                        // a datagram (Data) by way of the peer, or to go on from here (Node, How)
 	EventFrom                       // where the peer sees this end come from is another (SeenFrom)
+	EventLine                       // what the way from the peer carries is another (Line)
 	EventAnswer                     // the peer asked what has arrived, or declared something: send TellOn(Path) now, after the events before this one are dealt with
+	EventKnock                      // the peer asks that flows it is to open be knocked first (Knock): see Link.SayKnocked
 )
 
 // HopStatus is one chain segment's measured quality. Hop counts segments upstream
@@ -135,6 +137,7 @@ type Event struct {
 	Path      uint8          // EventAnswer: the path to answer on
 	Node      [8]byte        // EventVia
 	How       uint8          // EventVia: frame.Via*
+	Knock     []frame.Knock  // EventKnock: the flows the peer is to open, to be knocked before its first datagram on each
 }
 
 // pathState is what a link knows about one path: what it measured of its own
@@ -222,6 +225,8 @@ type Link struct {
 		from netip.AddrPort
 	}
 
+	line atomic.Pointer[cc.Resume] // Line
+
 	// HARQ, off unless EnableHARQ. harqOn and harq are set before use; answered and
 	// harqTokens are guarded by mu, nacks by decodeMu.
 	harqOn     bool
@@ -298,7 +303,9 @@ type Link struct {
 
 	after    [crypto.MaxPaths]atomic.Pointer[after]
 	flowsDue atomic.Uint32 // the paths whose flow has come to its mark (FlowDue), a bit each
-	young    int           // Young
+	young    int           // Young,
+	soon     int           // and less than which none is cut soon
+	proven   atomic.Bool   // one has come past there, or it is known that none does (unproven)
 }
 
 // New builds a Link over an established session.
@@ -631,7 +638,7 @@ func (l *Link) sealAs(dst []byte, path uint8, pl []byte, flags byte, traffic, fi
 		// packet went would be kept for nobody, at a clock read a packet.
 		// What it asks is followed up all the same.
 		if flags&frame.FlagWant != 0 {
-			l.asked(path, time.Now())
+			l.asked(path, ctr, time.Now())
 		}
 		return out, ctr
 	}
@@ -650,7 +657,7 @@ func (l *Link) sealAs(dst []byte, path uint8, pl []byte, flags byte, traffic, fi
 		l.ps.noteSend(path, len(wire), now)
 	}
 	if flags&frame.FlagWant != 0 {
-		l.asked(path, now)
+		l.asked(path, ctr, now)
 	}
 	return out, ctr
 }
@@ -1120,7 +1127,11 @@ func (l *Link) AppendStream(dst []byte, path uint8, token uint32, pkt []byte, fi
 		l.crosses(now)
 		l.ps.send[path].dataAt.Store(now.UnixNano())
 	}
-	out, _ := l.sealAs(dst, path, f[at:], 0, true, filler, now)
+	flags := byte(0)
+	if filler && l.unsure(path) {
+		flags = frame.FlagWant
+	}
+	out, _ := l.sealAs(dst, path, f[at:], flags, true, filler, now)
 	return out, nil
 }
 

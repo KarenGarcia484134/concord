@@ -114,8 +114,24 @@ const (
 	// together, and then none. A client's, to a peer that has crypto.CapCredit.
 	FieldCredit byte = 0x1a
 
+	// FieldLine: rate u32, kbit/s | round trip u16, ms | loss u16 | lost u16, both of 65535 | all u32, kbit/s: what the
+	// way from a server to its client carries, how much of anything it loses, how much was lost of what went there, and
+	// what all its paths carry together (cc.Resume). A server's when it has measured that; and a client's, what one told
+	// it when it was last there.
+	FieldLine byte = 0x1b
+
+	// FieldKnock: n × (port u16 | server port u16 | nonce u16), KnockMax at the most: flows this end is to
+	// open from its port to the server's port, once the server has knocked them (FieldKnocked). A client's, to
+	// a server that has crypto.CapKnock, for each flow of a path that a network is known to cut short. The
+	// server's datagram that goes first is one that such a network counts as the flow's beginning, so the
+	// flow is not cut as one this end began. It stands until the server has named it, or this end gives it up.
+	FieldKnock byte = 0x1c
+	// FieldKnocked: n × (port u16 | server port u16 | nonce u16): the knocks that the server has sent for the
+	// FieldKnock it has, named as they were. A server's.
+	FieldKnocked byte = 0x1d
+
 	// The declarations are FieldDeclLo to FieldDeclHi.
-	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldCredit
+	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldKnocked
 )
 
 // HopLen is one hop's length in a FieldHops.

@@ -38,7 +38,8 @@ import (
 // The session goes on by the port that most answers came by, and as many of the others to the
 // same address as it is to have paths are its further ones (openFurther).
 //
-// Not so under a look, where it is one flow that a browser opens, nor under TCP headers.
+// Under a look a browser opens one flow to a site: there it is several names that are asked for (Client.atOnce). Under TCP
+// headers it is one flow.
 const (
 	asksFrom = 4                    // to an address
 	asksMost = 8                    // in all

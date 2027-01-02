@@ -69,7 +69,14 @@ func testKeys(t *testing.T) {
 // two turns of the loop and its rests, with data to authenticate of every
 // length to past three vectors, at any alignment, in place and not; nothing
 // written past the end.
-func TestGCM(t *testing.T) { widths(t, testGCM) }
+func TestGCM(t *testing.T) {
+	func(w int) {
+		defer func() { width = w }()
+		width = 0
+		t.Run("std", testGCM)
+	}(width)
+	widths(t, testGCM)
+}
 
 func testGCM(t *testing.T) {
 	r := rand.New(rand.NewPCG(2, 2))
@@ -152,6 +159,32 @@ func testOverlapIsRefused(t *testing.T) {
 		}
 	}()
 	g.Seal(b[8:8], make([]byte, 12), b[:300], nil)
+}
+
+func TestGCMNoAlloc(t *testing.T) { widths(t, testGCMNoAlloc) }
+
+func testGCMNoAlloc(t *testing.T) {
+	g, err := NewGCM(make([]byte, KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt := make([]byte, 256)
+	aad := make([]byte, 8)
+	out := make([]byte, 0, len(pt)+tagSize)
+	ct := g.Seal(nil, make([]byte, nonceSize), pt, aad)
+	sealAllocs := testing.AllocsPerRun(100, func() {
+		var nonce [nonceSize]byte
+		out = g.Seal(out[:0], nonce[:], pt, aad)
+	})
+	openAllocs := testing.AllocsPerRun(100, func() {
+		var nonce [nonceSize]byte
+		if _, err := g.Open(out[:0], nonce[:], ct, aad); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if sealAllocs != 0 || openAllocs != 0 {
+		t.Fatalf("Seal/Open allocated %.0f/%.0f times, want 0/0", sealAllocs, openAllocs)
+	}
 }
 
 func TestCTR(t *testing.T) {

@@ -33,7 +33,7 @@ func (c *Conn) Learned() Learned {
 	all := make(Learned, len(c.lanes))
 	for _, l := range c.lanes {
 		h := l.haste
-		h = haste{rate: h.rate, held: h.held, after: h.after, well: h.well, ill: h.ill, again: h.again, past: h.past} // not the burst under way
+		h = haste{rate: h.rate, hint: h.hint, held: h.held, after: h.after, well: h.well, ill: h.ill, again: h.again, past: h.past} // not the burst under way
 		all[l.id] = laneSense{l.path, l.pv, l.loss, l.spells, h, l.outs, l.outN, l == c.main, l.helps, l.tryAt, l.tryIn}
 	}
 	return all

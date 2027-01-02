@@ -518,7 +518,6 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 			}
 			rs.out = least + sample.Queue
 			rs.queue = sample.Queue
-			r.crRTT(rs.out)
 		}
 		si.told = true
 	}
@@ -528,6 +527,9 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 		// known, so it says nothing about rate or loss -- and the counts are
 		// unsigned: their differences would wrap.
 		return sample
+	}
+	if rs.out > 0 {
+		r.crReport(rs.out, a.Bytes, a.RecvAt)
 	}
 	if si != nil {
 		if g := e.tagOf(si.tag); g != nil {

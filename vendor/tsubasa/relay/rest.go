@@ -38,6 +38,9 @@ import (
 var ( // tests shorten them
 	flowSays = 27 * time.Second // a flow with something open says something after so long a silence
 	flowOver = 29 * time.Second // and one with nothing open is over
+	// One that the server began is not, for another that this end begins is cut, and there it goes on after a silence of 198 s, as measured,
+	// and not after one of 328.
+	flowStays = 3 * time.Minute
 )
 
 const (

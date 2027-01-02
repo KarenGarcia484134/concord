@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"cmp"
 	"context"
 	mrand "math/rand/v2"
 	"net/netip"
@@ -75,6 +76,38 @@ func (c *Client) thirdsPass(l *link.Link) bool {
 	return true
 }
 
+// lineCarries notes what the server has measured of the way to this machine, for the next session by it.
+func (c *Client) lineCarries(l *link.Link) {
+	c.mu.Lock()
+	server, from, underTCP := c.sessionOf, c.wayOut, c.underTCP
+	c.mu.Unlock()
+	if _, apart := l.ApartPath(); apart {
+		return // it may be of the other wire than the next begins on
+	}
+	if at, err := netip.ParseAddrPort(server); err == nil {
+		c.cfg().Sites.carries(at.Addr(), from, underTCP, *l.Line())
+	}
+}
+
+// Carries is how much its server has found the way to this machine to carry, in bytes per second: in the session there is, or
+// in one before it from that address. 0: it has not said.
+func (c *Client) Carries() float64 {
+	c.mu.Lock()
+	l, server, from, underTCP := c.link, c.sessionOf, c.wayOut, c.underTCP
+	c.mu.Unlock()
+	if l == nil {
+		return 0
+	}
+	r := l.Line()
+	if at, err := netip.ParseAddrPort(server); r == nil && err == nil {
+		r = c.cfg().Sites.line(at.Addr(), from, underTCP)
+	}
+	if r == nil {
+		return 0
+	}
+	return cmp.Or(r.All, r.Bandwidth)
+}
+
 // tend looks after the client's session, and after the one that takes its
 // place when it has one.
 func (c *Client) tend(ctx context.Context) {
@@ -90,6 +123,7 @@ func (c *Client) tend(ctx context.Context) {
 		var due <-chan time.Time
 		var paths <-chan struct{}
 		if l != nil {
+			paths = l.PathNews()
 			now := time.Now()
 			if l != on { // the session is told first what is asked of it
 				on, a.cfg, long = l, s.Config, false
@@ -121,7 +155,7 @@ func (c *Client) tend(ctx context.Context) {
 			if line := stand.news(l, now); line != "" {
 				c.cfg().logf("paths (* carries traffic): %s", line)
 			}
-			due, paths = l.Alarm(), l.PathNews()
+			due = l.Alarm()
 		}
 		select {
 		case <-ctx.Done():

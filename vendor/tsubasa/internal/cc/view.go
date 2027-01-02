@@ -24,6 +24,7 @@ type View struct {
 	First     int       // and let there be at the first
 	Pacing    float64   // bytes per second it sends at
 	Bandwidth float64   // bytes per second the path delivers; 0 before it is known
+	Lasts     float64   // and what it does for long, if that is known to be less
 	BDP       int       // the path's worth: that rate over the round trip with no queue of this end's on it
 	MSS       int
 	ProbeRTT  bool // the rate control is emptying its share of the path
@@ -88,7 +89,7 @@ func (e *Estimator) View() View {
 		SRTT: e.srtt, RTTVar: e.rttvar, LastRTT: e.lastRTT, MinRTT: least, Queue: e.queue, Stood: r.qLast,
 		Out: e.out, OutLeast: near, OutKnown: e.outOK, First: r.initCwnd, OwnLoss: (e.own.sent - e.own.recv + 1) / (e.own.sent + 2),
 		InFlight: int(e.sum - e.ackSum), Since: since, Heard: e.heard, Window: r.cwnd(), Scarce: e.lends.n > 0, Left: left, Pacing: r.pacingRate(e.srtt),
-		Bandwidth: r.bw.get(), BDP: r.bdp(), MSS: r.mss, ProbeRTT: r.mode == bbrProbeRTT,
+		Bandwidth: r.bw.get(), Lasts: r.lasts(), BDP: r.bdp(), MSS: r.mss, ProbeRTT: r.mode == bbrProbeRTT,
 		Delivered: e.last.Bytes, At: e.last.RecvAt, Fated: e.fated, Lost: e.lost, OwnFated: e.ownFated, OwnLost: e.ownLost,
 		Passes: passes, Drops: drops,
 		Mode: r.mode.String(), Round: r.round, Filled: r.filled, Steady: r.mode == bbrProbeBW, Sought: r.sought, Sampled: r.pathSampled, Told: e.told, LimitedUntil: e.limitedUntil,
@@ -257,7 +258,7 @@ func (e *Estimator) Seed(rtt time.Duration) {
 	e.mu.Lock()
 	e.changes.Add(1)
 	if e.srtt == 0 && rtt > 0 {
-		e.srtt, e.rttvar, e.seeded = rtt, rtt/2, true
+		e.srtt, e.rttvar, e.seeded, e.rate.seed = rtt, rtt/2, true, rtt
 	}
 	e.mu.Unlock()
 }

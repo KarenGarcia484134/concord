@@ -8,6 +8,7 @@
 package vaes
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/subtle"
@@ -35,7 +36,7 @@ func newTable(key []byte) *table {
 }
 
 // NewGCM is AES-256-GCM with nonces of 12 bytes and tags of 16.
-func NewGCM(key []byte) (cipher.AEAD, error) {
+func NewGCM(key []byte) (*GCM, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -44,22 +45,27 @@ func NewGCM(key []byte) (cipher.AEAD, error) {
 		return nil, aes.KeySizeError(len(key))
 	}
 	std, err := cipher.NewGCM(block)
-	if err != nil || width == 0 {
-		return std, err
+	if err != nil {
+		return nil, err
 	}
-	return &gcm{std, newTable(key)}, nil
+	if width == 0 {
+		return &GCM{AEAD: std}, nil
+	}
+	return &GCM{std, newTable(key)}, nil
 }
 
-type gcm struct {
+// GCM is AES-256-GCM, a cipher.AEAD.
+type GCM struct {
 	cipher.AEAD
 	t *table
 }
 
 var errOpen = errors.New("vaes: message authentication failed")
 
-func (g *gcm) Seal(dst, nonce, plaintext, data []byte) []byte {
-	if len(plaintext) > most || len(data) > aes.BlockSize || len(nonce) != nonceSize {
-		return g.AEAD.Seal(dst, nonce, plaintext, data)
+func (g *GCM) Seal(dst, nonce, plaintext, data []byte) []byte {
+	if g.t == nil || len(plaintext) > most || len(data) > aes.BlockSize || len(nonce) != nonceSize {
+		// Copy nonce before the interface call so it stays off the heap on the fast path.
+		return g.AEAD.Seal(dst, bytes.Clone(nonce), plaintext, data)
 	}
 	all, out := extend(dst, len(plaintext)+tagSize)
 	overlap(out, plaintext)
@@ -67,10 +73,10 @@ func (g *gcm) Seal(dst, nonce, plaintext, data []byte) []byte {
 	return all
 }
 
-func (g *gcm) Open(dst, nonce, ciphertext, data []byte) ([]byte, error) {
+func (g *GCM) Open(dst, nonce, ciphertext, data []byte) ([]byte, error) {
 	n := len(ciphertext) - tagSize
-	if n < 0 || n > most || len(data) > aes.BlockSize || len(nonce) != nonceSize {
-		return g.AEAD.Open(dst, nonce, ciphertext, data)
+	if g.t == nil || n < 0 || n > most || len(data) > aes.BlockSize || len(nonce) != nonceSize {
+		return g.AEAD.Open(dst, bytes.Clone(nonce), ciphertext, data)
 	}
 	all, out := extend(dst, n)
 	overlap(out, ciphertext)
@@ -85,7 +91,7 @@ func (g *gcm) Open(dst, nonce, ciphertext, data []byte) ([]byte, error) {
 }
 
 // run seals or opens src into as much of dst.
-func (g *gcm) run(seal bool, dst, src, nonce, data []byte, tag *[tagSize]byte) {
+func (g *GCM) run(seal bool, dst, src, nonce, data []byte, tag *[tagSize]byte) {
 	var aad [aes.BlockSize]byte
 	copy(aad[:], data)
 	to, from, n := unsafe.SliceData(dst), unsafe.SliceData(src), len(src)

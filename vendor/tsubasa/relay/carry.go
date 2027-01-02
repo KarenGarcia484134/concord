@@ -348,7 +348,7 @@ const CarriedOverhead = carryHdr
 func carriedConfig(cfg Config) Config {
 	cfg.FEC = FECConfig{}
 	cfg.Win = sizing.Window{}
-	cfg.Calibrate, cfg.CC = false, false
+	cfg.Calibrate, cfg.CC, cfg.Knock = false, false, false
 	cfg.Obfs, cfg.ObfsPrefix, cfg.Look, cfg.LookName, cfg.LookTarget = false, "", "", "", ""
 	cfg.Transport, cfg.Paths, cfg.Hop, cfg.Autotune = "", 1, 0, 0
 	cfg.Control, cfg.Mesh, cfg.Peers = nil, nil, staying(cfg.Peers)

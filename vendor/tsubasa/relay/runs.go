@@ -116,7 +116,11 @@ func (j *joins) try(l *link.Link, ws [][]byte, logf func(string, ...any)) (ask [
 		if k = eopOf(sealed, nil, i); k-i > 1 {
 			j.next = now.Add(time.Second) // the answer may not come
 			j.state.CompareAndSwap(joinsUnknown, joinsTrying)
-			return l.AskAfter(sealed[i:k], func(came bool) { j.told(came, logf) })
+			return l.AskAfter(sealed[i:k], func(came, known bool) {
+				if known {
+					j.told(came, logf)
+				}
+			})
 		}
 	}
 	return nil

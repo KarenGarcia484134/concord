@@ -187,7 +187,7 @@ func (o tsubasaConfig) relayConfig(c *tsubasaClient) (relay.Config, time.Duratio
 		FEC: relay.FECConfig{Enabled: o.FEC, MaxGen: o.FECGen, MinRedundancy: o.FECMin,
 			ResidualTarget: o.FECTarget, HARQ: o.HARQ},
 		Paths: o.Paths, Calibrate: o.Calibrate, Reorder: o.Reorder,
-		CC: o.CC, MaxRate: rate, Hop: hop,
+		CC: o.CC, MaxRate: rate, Hop: hop, Knock: true,
 		Control: c.control, Logger: log.New(c, "", 0),
 	}
 	if o.Look != "" {

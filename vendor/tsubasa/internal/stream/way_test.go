@@ -17,16 +17,15 @@ import (
 type way struct {
 	mu                      sync.Mutex
 	est                     *cc.Estimator
-	ctr                     uint64 // packets sent
-	high, pkts, bytes, told uint64 // the receiving end's count
+	epoch                   time.Time // the zero of the receiving end's clock, which is not the sender's
+	ctr                     uint64    // packets sent
+	high, pkts, bytes, told uint64    // the receiving end's count
 	highAt                  time.Time
 	owed, last              bool // a report is owed; the last time one was asked for, there was something to say
 	mute                    bool // each report that goes back is lost, and by itself
 }
 
-var wayEpoch = time.Now()
-
-func newWay() *way { return &way{est: cc.New()} }
+func newWay() *way { return &way{est: cc.New(), epoch: time.Now().Add(-7 * time.Hour)} }
 
 // sent enters a packet in the account and gives it its number.
 func (w *way) sent(n int, now time.Time, filler bool) uint64 {
@@ -68,8 +67,7 @@ func (w *way) owe(_ uint8, again bool) {
 	w.mu.Unlock()
 }
 
-// report is the report that goes back now, if one is owed. The receiving
-// end's clock is not the sender's.
+// report is the report that goes back now, if one is owed.
 func (w *way) report(now time.Time) *cc.Ack {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -81,7 +79,7 @@ func (w *way) report(now time.Time) *cc.Ack {
 		return nil
 	}
 	return &cc.Ack{Ctr: w.high, Number: w.high, Packets: w.pkts, Bytes: w.bytes,
-		RecvAt: w.highAt.Sub(wayEpoch) + 7*time.Hour, Hold: now.Sub(w.highAt)}
+		RecvAt: w.highAt.Sub(w.epoch), Hold: now.Sub(w.highAt)}
 }
 
 // config has a connection that sends on w and receives on back go by them.

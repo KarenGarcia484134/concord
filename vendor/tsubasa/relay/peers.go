@@ -415,23 +415,19 @@ func (k *keyring) mayHold(key *serverKey, a netip.Addr) bool {
 	return !containsAddr(held, a)
 }
 
-// taken is what a server takes of a client's word for the inner addresses it
-// holds: those its key may have. Networks wider than an address are not
-// taken yet.
-func (k *keyring) taken(cfg Config, key *serverKey, said []netip.Prefix) (word []netip.Addr) {
+// taken is a client's word for the inner addresses it holds: those its key may
+// have, and the others. Networks wider than an address are not taken yet.
+func (k *keyring) taken(key *serverKey, said []netip.Prefix) (word, others []netip.Addr) {
 	for _, p := range said {
-		if !p.IsSingleIP() || len(word) == maxInnerAddrs {
-			continue
+		switch {
+		case !p.IsSingleIP() || len(word)+len(others) == maxInnerAddrs:
+		case k.mayHold(key, p.Addr()):
+			word = append(word, p.Addr())
+		default:
+			others = append(others, p.Addr())
 		}
-		if !k.mayHold(key, p.Addr()) {
-			if n, due := k.unowned.count(time.Now()); due {
-				cfg.logf("%d inner address(es) declared or sent from that the sender does not hold, the latest by %s: %v", n, key.who(), p.Addr())
-			}
-			continue
-		}
-		word = append(word, p.Addr())
 	}
-	return word
+	return word, others
 }
 
 func containsAddr(prefixes []netip.Prefix, a netip.Addr) bool {

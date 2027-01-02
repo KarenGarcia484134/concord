@@ -64,7 +64,7 @@ path() {
 	for dev in lbrs lbrc; do
 		ip netns exec lbr tc qdisc add dev $dev root netem delay "${DELAY}ms" loss "$LOSS%" rate "${RATE}mbit" limit 20000
 	done
-	mkdir -p "$T/www"; truncate -s 512M "$T/www/big"; head -c 65536 /dev/urandom > "$T/www/small"
+	mkdir -p "$T/www"; truncate -s 4G "$T/www/big"; head -c 65536 /dev/urandom > "$T/www/small"
 	$S python3 -m http.server 8080 --bind 0.0.0.0 --directory "$T/www" > /dev/null 2>&1 &
 	cat > "$T/recv.py" <<-'PY'
 	import socket, sys, time
@@ -127,6 +127,8 @@ echo "path: ${RATE} Mbit/s, ${DELAY} ms each way; downloads cut off after ${SECS
 for loss in $LOSSES; do
 	echo "loss ${loss} % each way                       download, and its cost   64 kB   UDP lost, and its cost"
 	LOSS=$loss; path; cc cubic
+	# 1 Gbit/s over 120 ms is 15 MB under way, more than a TCP may have by itself.
+	for ns in lbs lbc; do ip netns exec $ns sysctl -q -w net.ipv4.tcp_rmem="4096 131072 67108864" net.ipv4.tcp_wmem="4096 65536 67108864"; done
 	measure "no tunnel" 10.250.1.1 10.250.1.1
 
 	umask 077; "$WG" genkey > "$T/ks"; "$WG" genkey > "$T/kc"

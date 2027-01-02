@@ -883,7 +883,7 @@ HTTP/3 connections are closed with a CONNECTION_CLOSE.
 
 ### Experimental tsubasa (`type: tsubasa`)
 
-The outbound uses tsubasa v314.03 (`9d262116`) and accepts yamabiko's `tsubasa://` links.
+The outbound uses tsubasa v314.72+ (`c3939fd2`) and accepts yamabiko's `tsubasa://` links.
 Wire protocol v2 supports tsubasa 310, 312, 313, and 314 peers, including each relay in a chain.
 For a carried session, `server` and `port` identify the first relay, and `ports` can list additional ports and ranges
 to try at startup. `via` supplies the chain's password, and `password` authenticates the end-to-end session.

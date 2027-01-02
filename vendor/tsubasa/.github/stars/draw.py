@@ -4,7 +4,7 @@
 usage: draw.py OUT   (GITHUB_REPOSITORY and GH_TOKEN in the environment)
 
 Each star and fork is drawn at the time it came; one taken back is in neither count.
-Under them the releases are the stations of a line. Needs nothing but Python: the
+Under them is a line, cut where each generation of releases began. Needs nothing but Python: the
 letters are outlines, in print.json.
 """
 import datetime as dt
@@ -108,21 +108,22 @@ def draw(repo, first, stars, forks, releases, now):
     if marks[0][2]:
         o.append(text(LEFT - 16, BASE + 30, f"{day0:%b}", 21, "700", SOFT, "end"))
 
-    # The releases: a candidate by its name, the others by their generation, amid its stations.
-    o.append(line(LEFT, RAIL, RIGHT, RAIL, ink, 9) + text(LEFT - 16, RAIL + 7, "releases", 19, "700", ink, "end"))
-    names, last = {}, -1e9
+    # The releases by their generations, rc.2 or 313: the line is cut where the first of each came out.
+    o.append(text(LEFT - 16, RAIL + 7, "releases", 19, "700", ink, "end"))
+    began = {}
     for t, tag in releases:
-        name = tag.removeprefix("v").removeprefix("1.0.0-")
-        names.setdefault(name if name.startswith("rc") else name.split(".")[0], []).append(x(t))
-        if x(t) - last >= 9:
-            last = x(t)
-            o.append(f'<circle cx="{last:.1f}" cy="{RAIL}" r="8.5" fill="#ffffff" stroke="{ink}" stroke-width="4"/>')
+        name = tag.removeprefix("v").removeprefix("1.0.0-").split(".")
+        began.setdefault(".".join(name[:2 if name[0] == "rc" else 1]), x(t))
+    ends = [at - 5 for at in list(began.values())[1:]] + [RIGHT]
     taken = []
-    for name, xs in sorted(names.items(), key=lambda e: (e[0].count("."), -e[1][-1])):
-        at, half = sum(xs) / len(xs), width(name, 20, "700") / 2
-        if all(at + half + 8 < a or at - half - 8 > b for a, b in taken):
-            taken.append((at - half, at + half))
-            o.append(text(at, RAIL + 38, name, 20, "700", ink, "middle"))
+    for (name, at), end in sorted(zip(began.items(), ends), key=lambda e: (e[0][0].count("."), -e[1])):
+        o.append(line(at, RAIL, max(end, at + 1), RAIL, ink, 12))
+        mid, half = (at + end) / 2, width(name, 20, "700") / 2
+        for low in 38, 62:  # beside its neighbour's name, or under it
+            if all(low != l or mid + half + 8 < a or mid - half - 8 > b for l, a, b in taken):
+                taken.append((low, mid - half, mid + half))
+                o.append(text(mid, RAIL + low, name, 20, "700", ink, "middle"))
+                break
     head = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">'
     title = f"<title>{repo}: {len(stars)} stars, {len(forks)} forks</title>"
     light = head + title + "".join(o) + "</svg>\n"

@@ -78,9 +78,9 @@ func (c *Client) Take(cfg Config, keepalive time.Duration) error {
 		return nil
 	}
 	// Where the server was said to be, and where the session is if that is elsewhere.
-	d := c.dialPlace(s, idx, nil, c.servers[idx], 0)
+	d := c.dialPlace(s, idx, nil, c.servers[idx], 0, 0)
 	if d.err != nil && began.IsValid() && began != placeAt(c.servers[idx]) {
-		d = c.dialPlace(s, idx, nil, net.UDPAddrFromAddrPort(began), 0)
+		d = c.dialPlace(s, idx, nil, net.UDPAddrFromAddrPort(began), 0, 0)
 	}
 	if d.err != nil {
 		return d.err

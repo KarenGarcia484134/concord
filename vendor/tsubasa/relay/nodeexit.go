@@ -226,13 +226,13 @@ type exitDialer struct{ e *NodeExit }
 
 func (d exitDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if network != "udp" {
-		s, err := d.e.opens(ctx, addr)
+		s, err := d.e.opens(ctx, addr, false)
 		if err != nil {
 			return nil, err
 		}
 		return s, nil
 	}
-	s, err := d.e.opens(ctx, udpPrefix+addr)
+	s, err := d.e.opens(ctx, udpPrefix+addr, false)
 	if err != nil {
 		return nil, err
 	}
@@ -240,11 +240,15 @@ func (d exitDialer) DialContext(ctx context.Context, network, addr string) (net.
 }
 
 // opens waits a while for a talk where there is none: the node may be starting anew.
-func (e *NodeExit) opens(ctx context.Context, what string) (*exitStream, error) {
+func (e *NodeExit) opens(ctx context.Context, what string, last bool) (*exitStream, error) {
 	for late := time.After(streamDialTimeout); ; {
 		told := e.x.talking.Next()
 		if t := e.talk(); t != nil {
-			if s, err := t.conn.Open(what); err == nil {
+			opens := t.conn.Open
+			if last {
+				opens = t.conn.OpenLast
+			}
+			if s, err := opens(what); err == nil {
 				e.open.Add(1)
 				return &exitStream{Stream: s, e: e}, nil
 			}
@@ -272,8 +276,10 @@ func (s *exitStream) Close() error {
 }
 
 // OpenStream opens a stream to addr (host:port), which the node connects to.
-func (e *NodeExit) OpenStream(addr string) (net.Conn, error) {
-	s, err := e.opens(context.Background(), addr)
+func (e *NodeExit) OpenStream(addr string) (net.Conn, error) { return e.stream(addr, false) }
+
+func (e *NodeExit) stream(addr string, last bool) (net.Conn, error) {
+	s, err := e.opens(context.Background(), addr, last)
 	if err != nil {
 		return nil, err
 	}
@@ -282,11 +288,21 @@ func (e *NodeExit) OpenStream(addr string) (net.Conn, error) {
 
 // OpenUDP opens a stream for datagrams to addr.
 func (e *NodeExit) OpenUDP(addr string) (DatagramFlow, error) {
-	s, err := e.opens(context.Background(), udpPrefix+addr)
+	s, err := e.opens(context.Background(), udpPrefix+addr, false)
 	if err != nil {
 		return nil, err
 	}
 	return &datagrams{s: s}, nil
+}
+
+// lastExit is a node as an exit whose streams go after all others; Last is as a Client's.
+type lastExit struct{ *NodeExit }
+
+func (e *NodeExit) Last() Transport { return lastExit{e} }
+
+func (e lastExit) OpenStream(addr string) (net.Conn, error) { return e.stream(addr, true) }
+func (e lastExit) OpenNamed(resolver netip.AddrPort, addr string) (net.Conn, error) {
+	return e.stream(atResolver(resolver, addr), true)
 }
 
 // NamesAvailable and OpenNamed are as a Client's.
@@ -296,7 +312,7 @@ func (e *NodeExit) NamesAvailable() bool {
 }
 
 func (e *NodeExit) OpenNamed(resolver netip.AddrPort, addr string) (net.Conn, error) {
-	return e.OpenStream(namedPrefix + resolver.String() + "/" + addr)
+	return e.OpenStream(atResolver(resolver, addr))
 }
 
 func (e *NodeExit) StreamsAvailable() bool   { return true }

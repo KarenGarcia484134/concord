@@ -100,10 +100,15 @@ func (c *Conn) look() {
 		l.doubt = p.Doubt
 		c.widest, c.worth = max(c.widest, l.pv.Window), max(c.worth, uint64(l.pv.BDP))
 	}
+	sure := slices.ContainsFunc(c.lanes, func(l *lane) bool { return l.here && !l.doubt })
+	if !sure {
+		if i := slices.IndexFunc(c.room, func(p Path) bool { return !p.Doubt }); i >= 0 {
+			c.laneOf(c.room[i].ID).here, sure = true, true // one that has just begun anew is better than one that may not be there
+		}
+	}
 	if !slices.ContainsFunc(c.lanes, func(l *lane) bool { return l.here }) {
 		c.laneOf(c.room[0].ID).here = true // all of them have begun anew since they were named
 	}
-	sure := slices.ContainsFunc(c.lanes, func(l *lane) bool { return l.here && !l.doubt })
 	for _, l := range c.lanes {
 		l.doubt = l.doubt && sure // there has to be one
 		if !l.here && l.path != nil {
@@ -324,10 +329,17 @@ func (l *lane) bring(size, windows int, now time.Time) time.Duration {
 	return l.brings(size, windows, now, word, late)
 }
 
+// pastAll is more than bring is of any path that takes something: what the clocks differ by is in that, and with brief reports they
+// differ by 72 minutes (link.whole). (It was one hour. What a spent flow had no room for waited for it, and the others idled.)
+const pastAll = 1000 * time.Hour
+
 // brings is bring, given word.
 func (l *lane) brings(size, windows int, now time.Time, word, late time.Duration) time.Duration {
-	if l.doubt || l.spent() {
-		return time.Hour
+	if l.doubt {
+		return 2 * pastAll // the last: where a flow is spent the far end is there, and the next is to come
+	}
+	if l.spent() {
+		return pastAll
 	}
 	wait := max(l.nextSend.Sub(now), l.pv.Out-l.pv.OutLeast, late)
 	if l.full(size, windows) {
@@ -543,7 +555,7 @@ func (c *Conn) waits() bool {
 	s := c.ready[len(c.ready)-1]
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lately*2 < c.busiest && s.finOff()-s.sendNext <= uint64(atOnce*c.cfg.MaxPacket())
+	return s.goesAhead() && s.finOff()-s.sendNext <= uint64(atOnce*c.cfg.MaxPacket())
 }
 
 const atOnce = 4 // as many packets as the rate control always lets be on their way
@@ -565,7 +577,26 @@ func (c *Conn) gets(l, first *lane, size int, now time.Time) bool {
 	if _, late := c.main.word(now); !l.helps && l != c.trial.of && late == 0 {
 		return false
 	}
-	return l.surely(size, 1, now) < c.main.bring(size, 1, now)+c.main.done(int(min(c.backlog, 1<<30)))
+	return c.relieves(l, size, c.backlog, now)
+}
+
+// relieves says whether size bytes are there by l before the main path is through with left.
+func (c *Conn) relieves(l *lane, size int, left uint64, now time.Time) bool {
+	return l.surely(size, 1, now) < c.main.bring(size, 1, now)+c.main.done(int(min(left, 1<<30)))
+}
+
+// atEnd is where in the line (ready) the path at hand takes from, which is not the first: the stream that has sent the most
+// lately. Of such a path too what goes last has no more than the others leave: it is one of these, but for what the first path
+// has, as long as that relieves the main one.
+func (c *Conn) atEnd(size int) int {
+	others := len(c.ready) - c.lasts.ready
+	if c.apart {
+		others--
+	}
+	if c.lasts.ready > 0 && others > 0 && (c.lane == c.main || c.relieves(c.lane, size, c.backlog-min(c.lasts.backlog, c.backlog), time.Now())) {
+		return c.lasts.ready
+	}
+	return 0
 }
 
 // another is a path that has room and gets something, first having none; nil for

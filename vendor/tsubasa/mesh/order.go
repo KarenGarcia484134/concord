@@ -56,7 +56,7 @@ func (m *Map) settle() {
 	})
 	of := func(w word) *node { return m.nodes[w.cert.Key.ID()] }
 	signers, names := map[ID]signer{{}: {can: math.MaxUint16}}, map[string]bool{} // the owner came before all
-	invites, brought := []*node{}, map[ID]word{}
+	invites, brought := map[ID]*node{}, map[ID]word{}
 	stand := func(n *node, holds word, c Cert) {
 		if c.Can&(Revoked|Invited) == 0 {
 			if own, ok := n.by[n.id]; ok && own.after(holds.said) {
@@ -71,7 +71,7 @@ func (m *Map) settle() {
 		switch {
 		case c.Can&Revoked != 0:
 		case c.Can&Invited != 0:
-			invites = append(invites, n)
+			invites[n.id] = n
 		case c.Can&Admit != 0:
 			signers[n.id] = signer{c.Rank, c.Can}
 		}
@@ -81,53 +81,55 @@ func (m *Map) settle() {
 		s, ok := signers[w.cert.By]
 		return ok && s.rank < min(rank, w.cert.Rank)
 	}
-	for more := true; more; {
-		for _, w := range all { // by rank, so that whoever may say something of a node is settled before it
-			n, rank := of(w), w.cert.Rank
-			if n.in || !counts(w, rank) {
-				continue
-			}
-			var last word
-			for _, w := range n.by {
-				if counts(w, rank) && w.after(last.said) {
-					last = w
-				}
-			}
-			c, s := last.cert, signers[last.cert.By]
-			c.Rank = rank
-			c.Can &= s.can | Relay | Exit | Invited | Revoked // nobody gives what it has not
-			c.Only = slices.DeleteFunc(slices.Clone(c.Only), func(g Grant) bool {
-				return s.can&Open == 0 || g.What == Anywhere && s.can&Leave == 0
-			})
-			stand(n, last, c)
+	first := func(i *node) word { // an invitation brings in one machine, the first, and says nothing of those that are in
+		w, known := brought[i.id]
+		if known {
+			return w
 		}
-		more = false
-		for _, i := range invites {
-			if _, ok := brought[i.id]; ok {
-				continue
-			}
-			var first word // it brings in one machine, the first, and says nothing of those that are in
-			for _, w := range all {
-				if w.cert.By == i.id && w.cert.Can&(Revoked|Invited) == 0 && i.cert.Rank < w.cert.Rank && (!of(w).in || i.cert.Rank < of(w).cert.Rank) &&
-					(first.raw == nil || first.after(w.said)) {
-					first = w
-				}
-			}
-			if brought[i.id] = first; first.raw != nil && !of(first).in {
-				c := first.cert
-				c.Can &= i.cert.Can &^ Invited
-				c.Only = i.cert.Only
-				stand(of(first), first, c)
-				more = true // for those it has signed for
-				break
+		for _, o := range all {
+			if o.cert.By == i.id && o.cert.Can&(Revoked|Invited) == 0 && i.cert.Rank < o.cert.Rank && (!of(o).in || i.cert.Rank < of(o).cert.Rank) &&
+				(w.raw == nil || w.after(o.said)) {
+				w = o
 			}
 		}
+		brought[i.id] = w
+		return w
+	}
+	for _, w := range all { // by rank, so that whoever may say something of a node is settled before it
+		n, rank := of(w), w.cert.Rank
+		if n.in {
+			continue
+		}
+		i := invites[w.cert.By]
+		if !counts(w, rank) && (i == nil || !first(i).is(w.said)) {
+			continue
+		}
+		var last word
+		for _, w := range n.by {
+			if counts(w, rank) && w.after(last.said) {
+				last = w
+			}
+		}
+		if last.raw == nil { // it has the invitation's word alone
+			c := w.cert
+			c.Can &= i.cert.Can &^ Invited
+			c.Only = i.cert.Only
+			stand(n, w, c)
+			continue
+		}
+		c, s := last.cert, signers[last.cert.By]
+		c.Rank = rank
+		c.Can &= s.can | Relay | Exit | Invited | Revoked // nobody gives what it has not
+		c.Only = slices.DeleteFunc(slices.Clone(c.Only), func(g Grant) bool {
+			return s.can&Open == 0 || g.What == Anywhere && s.can&Leave == 0
+		})
+		stand(n, last, c)
 	}
 	for id, n := range m.nodes {
 		maps.DeleteFunc(n.by, func(by ID, w word) bool {
-			i, invited := brought[by]
+			i := invites[by]
 			own := by == id && n.cert.Can&(Revoked|Invited) == 0
-			return !n.in && id != m.self || n.in && !counts(w, n.cert.Rank) && !(invited && i.said.is(w.said)) && !own
+			return !n.in && id != m.self || n.in && !counts(w, n.cert.Rank) && !(i != nil && first(i).is(w.said)) && !own
 		})
 		switch {
 		case n.in:

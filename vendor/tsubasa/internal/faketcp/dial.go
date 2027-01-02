@@ -37,7 +37,7 @@ type Conn struct {
 	reading   sync.Mutex
 	more      []byte // datagrams of the last packet read that are still to be given out
 	first     uint32 // the number of the first byte that comes
-	ahead     bool   // Ahead
+	from, at  uint32 // and of more, and of what was read last
 	mtu       func() int
 	again     int // how often Again was called
 	rtt       time.Duration
@@ -110,7 +110,7 @@ func (c *Conn) take(seg segment) []byte {
 		_ = c.s.send(seg.srcIP, reply)
 	}
 	if len(data) > 0 {
-		c.ahead = seg.seq != c.first
+		c.from = seg.seq
 	}
 	return data
 }
@@ -126,8 +126,8 @@ func (c *Conn) takes() uint32 {
 	return mssIn(n, c.server.Addr())
 }
 
-// Ahead says that what was read last is not what the other end said first, which is lost, or on its way still.
-func (c *Conn) Ahead() bool { return c.ahead }
+// At is how much the other end has said ahead of what was read last.
+func (c *Conn) At() int { return int(int32(c.at - c.first)) }
 
 // MTU is how long a packet may be on the way there by what the two ends have said, and a router between them that makes them
 // say less.
@@ -165,7 +165,7 @@ func (c *Conn) Again(data [][]byte) error {
 	c.ep.most = min(c.ep.most, c.takes())
 	err := c.s.sendAgain(c.ep, c.ep.synSeq+1, data, c.ep.most)
 	if c.again++; c.again > 1 && err == nil {
-		err = c.s.sendAgain(c.ep, c.ep.synSeq+1, data, againMost)
+		err = c.s.sendAgain(c.ep, c.ep.synSeq+1, data, againLeast)
 	}
 	return err
 }
@@ -218,7 +218,7 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		}
 	}
 	d, more := cut(c.more)
-	c.more = more
+	c.at, c.from, c.more = c.from, c.from+uint32(len(d)), more
 	return copy(b, d), nil
 }
 

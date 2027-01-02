@@ -309,6 +309,7 @@ func (e *Engine) dialFrom(ctx context.Context, f *own) (net.Conn, error) {
 // Close releases the stack.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
+		e.ep.Attach(nil) // of a stack that is closed the first fragment takes a lock for good, and the next waits for that
 		e.mu.Lock()
 		e.cancel()
 		e.mu.Unlock()

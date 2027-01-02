@@ -295,6 +295,9 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 	}
 	s.keepOpenPaths(ss.key, addr)
 	resume, level := s.recallPath(ss.key, addr, time.Now())
+	if r := ss.link.Line(); r != nil && level != 0 {
+		resume, level = r, -1 // the client has been here before, and what is remembered is of its neighbours
+	}
 	s.endStreams(ss, k)
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
@@ -353,6 +356,11 @@ func (s *Server) streamConfig(st *serverStreams, token uint32) rstream.Config {
 			return 0
 		},
 		Paths: func(room []rstream.Path) ([]rstream.Path, int) { return st.path.of(st.link(), room) },
+		Measured: func(m rstream.Stats) {
+			if r, ok := measuredOf(m); ok && st.link() != nil {
+				st.link().SayLine(r)
+			}
+		},
 		Reporting: func(path uint8, again bool) {
 			if l := st.link(); l != nil {
 				l.ReportNow(path, again)
@@ -885,16 +893,40 @@ func (c *Client) OpenUDP(addr string) (DatagramFlow, error) {
 	if !c.DatagramsAvailable() {
 		return nil, ErrNoStreams
 	}
-	return c.open(udpPrefix + addr)
+	return c.open(udpPrefix+addr, false)
 }
 
-func (c *Client) open(addr string) (s *rstream.Stream, err error) {
+// lasts is a client whose streams go after all others; datagrams go as they come.
+type lasts struct{ *Client }
+
+// Last is the client for what is to have what all else by it leaves (stream.Conn.OpenLast).
+func (c *Client) Last() Transport { return lasts{c} }
+
+func (c lasts) OpenStream(addr string) (net.Conn, error) {
+	if !c.StreamsAvailable() {
+		return nil, ErrNoStreams
+	}
+	return c.open(addr, true)
+}
+
+func (c lasts) OpenNamed(resolver netip.AddrPort, addr string) (net.Conn, error) {
+	if !c.NamesAvailable() {
+		return nil, ErrNoStreams
+	}
+	return c.open(atResolver(resolver, addr), true)
+}
+
+func (c *Client) open(addr string, last bool) (s *rstream.Stream, err error) {
 	for range 2 { // the first may end just then: a rest has (restStreams)
 		cs := c.streamConn()
 		if cs == nil {
 			return nil, ErrNoStreams
 		}
-		if s, err = cs.conn.Open(addr); !errors.Is(err, rstream.ErrClosed) {
+		opens := cs.conn.Open
+		if last {
+			opens = cs.conn.OpenLast
+		}
+		if s, err = opens(addr); !errors.Is(err, rstream.ErrClosed) {
 			break
 		}
 	}
@@ -908,7 +940,7 @@ func (c *Client) OpenStream(addr string) (net.Conn, error) {
 	if !c.StreamsAvailable() {
 		return nil, ErrNoStreams
 	}
-	return c.open(addr)
+	return c.open(addr, false)
 }
 
 // StreamsOpen counts the streams open on the client's stream connection.
@@ -997,6 +1029,7 @@ func (c *Client) streamConn() *clientStreams {
 		},
 		Reads312:     has(crypto.Cap312),
 		Reads310:     has(crypto.Cap310),
+		Lasts:        has(crypto.CapLast),
 		Reserve:      c.streamReserve(),
 		IdleTimeout:  streamsWait(c.currentLink()),
 		Keepalive:    c.streamBeat,

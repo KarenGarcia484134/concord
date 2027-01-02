@@ -12,6 +12,15 @@ import (
 // answer as for a client there. IPv4, and none that only this machine can
 // reach. Nil where they cannot be read.
 
+// A Network is one that this machine is in by the adapter with that index: whom it is given to ask for names there, and
+// what that network says that its own are under, "" for nothing. Out is whether the machine goes out by it, or may.
+type Network struct {
+	Index     int
+	Resolvers []netip.Addr
+	Suffix    string
+	Out       bool
+}
+
 // usableResolvers keeps the IPv4 addresses of list that another host could
 // be, each once.
 func usableResolvers(list []string) []netip.Addr {

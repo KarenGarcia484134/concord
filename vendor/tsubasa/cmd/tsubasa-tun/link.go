@@ -36,7 +36,9 @@ func (s served) links(at string) ([]string, error) {
 		if _, port, err = net.SplitHostPort(s.listen); err != nil {
 			return nil, err
 		}
-		port, _, _ = strings.Cut(port, "-") // of a range, the first: the server tells its clients the others
+		if i := strings.IndexAny(port, "-,"); i > 0 {
+			port = port[:i] // of several, the first: the server tells its clients the others
+		}
 	}
 	v4, v6, err := netcfg.TunAddrs(s.tunAddr)
 	if err != nil {

@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // Package crypto is tsubasa's session layer: a one-round-trip authenticated key
-// exchange followed by an AEAD-sealed data channel. It is built from audited
-// standard-library primitives -- X25519 (crypto/ecdh), HKDF-SHA256
-// (crypto/hkdf) and AES-256-GCM (crypto/aes + crypto/cipher) -- but for
-// AES-256-GCM on processors with wide AES instructions, which is this
-// project's own (internal/vaes).
+// exchange followed by an AEAD-sealed data channel. It is built from X25519
+// (crypto/ecdh) and ML-KEM-768 (crypto/mlkem), HKDF-SHA256 (crypto/hkdf) and
+// AES-256-GCM (crypto/aes and crypto/cipher, and internal/vaes on processors
+// with wide AES instructions).
 //
-// SECURITY NOTE. The hand-written part is only the *choreography* below (which
-// public keys get mixed into which HKDF call, the replay window, the handshake
-// framing). That is the part most likely to harbour a bug, so it is kept small
-// and commented. The shape is deliberately WireGuard-like (ephemeral X25519 for
-// forward secrecy, a pre-shared key mixed into the KDF for authentication and
-// to resist a weak ephemeral RNG). If you extend it, get the change reviewed --
-// do not, for example, derive two directions' keys without the direction label,
-// or advance the replay window before the AEAD has authenticated the packet.
+// The shape is like WireGuard's: ephemeral keys for forward secrecy, and a
+// pre-shared key mixed into the KDF for authentication and to resist a weak
+// ephemeral RNG. What is added to it keeps to two rules: the keys of the two
+// directions are derived with the direction's label, and the replay window
+// moves on only when the AEAD has authenticated the packet.
 //
 //	Handshake-Init  (C->S):  0x00000000 | ephC[32] | nonce[12] | GCM_kinit(ts | fields | pad)        128..HSMax
 //	Handshake-Resp  (S->C):               ephS[32] | nonce[12] | GCM_kinit(ts | sid | fields | pad)  128..HSMax
@@ -220,6 +216,18 @@ const CapOutsiders Caps = 1 << 27
 // CapCredit: the end puts no more on a path's flow than the other says that one carries (frame.FieldCredit).
 const CapCredit Caps = 1 << 28
 
+// CapLine: a server that announces it says what it measures of the way to its client, and
+// takes from one that has been there before what that was then (frame.FieldCarried).
+const CapLine Caps = 1 << 29
+
+// CapKnock: the end sends, when the peer asks (frame.FieldKnock), a datagram from one of its ports to the peer's
+// address at the port the peer will open a flow from, before the peer's first datagram on that flow. A network that
+// counts the datagrams of a flow from the end that began it does not count such a flow as one that began on the peer.
+const CapKnock Caps = 1 << 31
+
+// CapLast: the end has a stream go after the others whose address begins with "last/" (stream.Conn.OpenLast).
+const CapLast Caps = 1 << 32
+
 // Bits 1 and 2 are not used: releases that spoke version 1 announced an earlier form of
 // streams with them. Nor are 9 to 11, 13 and 14: builds before 312 was released had its parts
 // with those, one by one.
@@ -228,7 +236,7 @@ const CapCredit Caps = 1 << 28
 const CapUDPEx Caps = 1 << 63
 
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere | CapNamed | CapThirds | CapBrief | CapRuns | CapOutsiders | CapCredit | CapUDPEx
+const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere | CapNamed | CapThirds | CapBrief | CapRuns | CapOutsiders | CapCredit | CapLine | CapKnock | CapLast | CapUDPEx
 
 // Optional handshake fields.
 const (
@@ -240,6 +248,7 @@ const (
 	fieldSpare     = 6 // Resp of a hybrid handshake only, to who announces CapElsewhere: the ports the server has to spare, 2 bytes each
 	fieldLongPiece = 7 // as fieldPiece, but for the piece itself: longer than a field can be, it ends the plaintext
 	fieldPiece     = 5 // of a value cut in n (1), which (1), and the piece: of the ML-KEM key in an init, of the ciphertext in a response (pieces.go)
+	fieldOther     = 8 // Init, behind fieldPath, and empty: the path goes another way by this flow (PathJoin.Other)
 )
 
 // VersionError is a handshake that authenticated and found no protocol version
@@ -381,10 +390,9 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-func nonceFor(ctr uint64) []byte {
-	var n [nonceSize]byte
+func nonceFor(ctr uint64) (n [nonceSize]byte) {
 	binary.BigEndian.PutUint64(n[4:], ctr)
-	return n[:]
+	return n
 }
 
 // ---- Session (data plane) -------------------------------------------------
@@ -453,7 +461,7 @@ func numberBy(by, low uint64) uint64 { return by - (by-low)&(shortNumbers-1) }
 
 // keys is one phase's pair of AEADs.
 type keys struct {
-	send, recv cipher.AEAD
+	send, recv *vaes.GCM
 }
 
 // Session is an established, keyed channel. Seal and Open may be called from
@@ -584,7 +592,8 @@ func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire
 	}
 	// AAD = the cleartext header, so id+counter are authenticated: what a short one
 	// leaves out, by the nonce.
-	return k.send.Seal(out, nonceFor(ctr), frame, out[n:]), ctr
+	nonce := nonceFor(ctr)
+	return k.send.Seal(out, nonce[:], frame, out[n:]), ctr
 }
 
 // Sealed is the counter that the next packet for a path has.
@@ -665,7 +674,8 @@ func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
 	if in {
 		to = wire[head:head]
 	}
-	pt, err := k.recv.Open(to, nonceFor(ctr), wire[head:], wire[:head])
+	nonce := nonceFor(ctr)
+	pt, err := k.recv.Open(to, nonce[:], wire[head:], wire[:head])
 	if err != nil {
 		return nil, Packet{}, ErrAuth
 	}

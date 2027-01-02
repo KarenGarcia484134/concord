@@ -7,6 +7,7 @@ package netcfg
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -113,24 +114,41 @@ func InterfaceOutside(tunName, address string) int {
 	if dst.Is6() {
 		family = windows.AF_INET6
 	}
-	skip, to := winInterfaceIndex(tunName), sockaddrOf(dst)
 	var rows []routeRow
 	for ifc, metric := range winInterfaceMetrics(family) {
-		var row windows.MibIpForwardRow2
-		var from windows.RawSockaddrInet
-		if code, _, _ := procGetBestRoute2.Call(0, uintptr(ifc), 0, uintptr(unsafe.Pointer(&to)), 0,
-			uintptr(unsafe.Pointer(&row)), uintptr(unsafe.Pointer(&from))); code != 0 {
-			continue // no route by it, or it is not connected
-		}
-		if a, ok := addrOf(&row.DestinationPrefix.Prefix); ok {
-			rows = append(rows, routeRow{netip.PrefixFrom(a, int(row.DestinationPrefix.PrefixLength)), ifc, uint64(row.Metric) + uint64(metric), true})
+		if p, m, ok := winBestRoute(ifc, dst); ok {
+			rows = append(rows, routeRow{p, ifc, uint64(m) + uint64(metric), true})
 		}
 	}
-	idx, ok := wayOutside(rows, dst, skip)
-	if !ok {
-		return 0
+	for skip := winInterfaceIndex(tunName); ; {
+		idx, ok := wayOutside(rows, dst, skip)
+		if !ok || winInterface(idx).OperStatus == windows.IfOperStatusUp {
+			return int(idx)
+		}
+		rows = slices.DeleteFunc(rows, func(r routeRow) bool { return r.iface == idx }) // it has its routes yet, and is not connected
 	}
-	return int(idx)
+}
+
+// winBestRoute is the route by which the interface ifc would have a packet for to, if there is one and it is connected.
+func winBestRoute(ifc uint32, to netip.Addr) (p netip.Prefix, metric uint32, ok bool) {
+	var row windows.MibIpForwardRow2
+	var from windows.RawSockaddrInet
+	at := sockaddrOf(to)
+	if code, _, _ := procGetBestRoute2.Call(0, uintptr(ifc), 0, uintptr(unsafe.Pointer(&at)), 0,
+		uintptr(unsafe.Pointer(&row)), uintptr(unsafe.Pointer(&from))); code != 0 {
+		return p, 0, false
+	}
+	a, ok := addrOf(&row.DestinationPrefix.Prefix)
+	return netip.PrefixFrom(a, int(row.DestinationPrefix.PrefixLength)), row.Metric, ok
+}
+
+// winInterface is what the system has of the interface idx, nothing where there is none.
+func winInterface(idx uint32) (row windows.MibIfRow2) {
+	row.InterfaceIndex = idx
+	if windows.GetIfEntry2Ex(windows.MibIfEntryNormal, &row) != nil {
+		return windows.MibIfRow2{}
+	}
+	return row
 }
 
 // winInterfaceIndex is the index of the interface name, 0 if there is none.

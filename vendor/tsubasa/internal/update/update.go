@@ -192,7 +192,7 @@ func (f Files) Get(ctx context.Context, program, release string) (err error) {
 	if archive == "" { // the names have the release's number: a list of another has none of them
 		return fmt.Errorf("release %s has nothing for %s/%s", release, runtime.GOOS, runtime.GOARCH)
 	}
-	if err := errors.Join(os.RemoveAll(f.next()), os.Mkdir(f.next(), 0o755)); err != nil {
+	if err := errors.Join(f.clear(f.next()), os.Mkdir(f.next(), 0o755)); err != nil {
 		return err
 	}
 	defer func() {
@@ -207,7 +207,7 @@ func (f Files) Get(ctx context.Context, program, release string) (err error) {
 	if err := unpack(file, func(name string, mode fs.FileMode, r io.Reader) error { return f.takes(program, name, mode, r) }); err != nil {
 		return fmt.Errorf("%s: %w", archive, err)
 	}
-	if err := os.Remove(file); err != nil {
+	if err := f.clear(file); err != nil {
 		return err
 	}
 	out, err := exec.CommandContext(ctx, f.Next(), "-version").CombinedOutput()

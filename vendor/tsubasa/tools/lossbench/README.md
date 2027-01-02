@@ -31,4 +31,4 @@ they are not on `PATH`).
 The loss is random and the same in both directions, which a real path's is
 not; the two ends, the tunnels and netem share one machine's processors. It
 says how the tunnels differ on such a path, not what a given path will do.
-The README has a run of it.
+[Measurements](../../docs/measurements.md) has runs of it.

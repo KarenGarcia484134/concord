@@ -487,7 +487,8 @@ func TestHybridHandshakeForAPath(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		join *PathJoin
-	}{{"a path", &PathJoin{SID: 0xdeadbeef, Path: 5}}, {"a session", nil}} {
+	}{{"a path", &PathJoin{SID: 0xdeadbeef, Path: 5}}, {"a path come back", &PathJoin{SID: 0xdeadbeef, Path: 5, Back: true}},
+		{"a path that goes another way", &PathJoin{SID: 0xdeadbeef, Path: 5, Back: true, Other: true}}, {"a session", nil}} {
 		ini, err := NewHybridInitiator(psk)
 		if err != nil {
 			t.Fatal(err)

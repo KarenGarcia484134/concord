@@ -36,6 +36,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -100,10 +101,11 @@ func main() {
 	tailRepair := flag.Bool("tail-repair", true, "server, with -streams: send repair packets behind what streams send, ahead of its loss, so that what is lost is rebuilt on arrival; without it repairs go once a loss is found, a round trip later")
 	maxRate := flag.String("max-rate", "", "server: the most the streams sent to clients take on the wire, in bits a second with IP and UDP headers counted, as 100M (k, M, G): the machine's port speed, which the stream rate control then never goes above. Shared by the clients: what one does not use, the others may. What goes as packets is not held to it")
 	connWindow := flag.String("conn-window", "", "server, with -streams: how far a client's streams may run ahead of what is read here, all together, as 32M (K, M, G): what each client's streams may make this server hold; 64M unless set, or a quarter of the memory the server keeps within where that is less. One stream has half of it at the most; over a long, fast path more of it lets one go faster")
+	knock := flag.Bool("knock", true, "under a look, where the network cuts flows that are begun at the client's end after a few datagrams, has the server begin them, if that helps: some let those be. Both ends; the client needs -renew-flows")
 	streams := flag.Bool("streams", false, "server: take TCP connections from clients as reliable streams and open them here, resolving names here too (yamabiko's SOCKS mode uses them when this is on); off, TCP is carried inside the tunnel")
 	gateway := flag.Bool("gateway", false, "server: act as an internet gateway (enable ip_forward + NAT the tunnel subnet; auto-reverted on exit)")
 	firewall := flag.Bool("firewall", true, "server, on Linux: have rules of this server's own in the host's firewall while it runs, beside the host's (docs/how-it-works.md, A server and its host's firewall); the log says which. false: leave the firewall alone")
-	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
+	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address; of two with one tun-addr the later goes by a free one here")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served. to = NAME in place of ips: the client is another machine's, of the network of -mesh, and what it sends is handed on there, sealed as it came")
 	controlAddr := flag.String("control", "", "server: serve the local control interface here: unix:PATH, a socket file for who may write the -config file, or a loopback address (127.0.0.1:PORT), where anybody on this machine can ask and there is only what tells of the clients. POST /v1/reload reads the -peers file again (as SIGHUP does), GET /v1/users counts each client, GET /v1/flows lists the connections the server has open for them; by the file there is more (docs/how-it-works.md)")
 	meshDir := flag.String("mesh", "", "server: be one of a network of one's own machines, which is kept in this directory ('tsubasa-tun mesh' says how a machine comes into one). The machines make sessions with one another and all hold one map of the network (implies -multi)")
@@ -227,7 +229,8 @@ func main() {
 		psk = keyOf(pw)
 	}
 	cfg := relay.Config{
-		PSK: psk, Peers: peers, Win: win, MaxWire: *mtu, Policy: pol,
+		Knock: *knock,
+		PSK:   psk, Peers: peers, Win: win, MaxWire: *mtu, Policy: pol,
 		FEC: relay.FECConfig{Enabled: *fecOn, MaxGen: *fecGen, MinRedundancy: *fecMin, ResidualTarget: *fecTarget, HARQ: *harq},
 		CC:  *ccOn, Measure: *report > 0 || *ccOn || *autotune > 0, Report: *report,
 		Autotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, Look: *look,
@@ -402,7 +405,7 @@ func main() {
 		if cfg.ConnWindow == 0 {
 			cfg.ConnWindow = uint64(min(64<<20, memory.Limit()/4))
 		}
-		cfg.Users, cfg.Inner = relay.NewUsers(), adapterAddrs(*tunAddr)
+		cfg.Users, cfg.Inner = relay.NewUsers(), tunnelAddrs(*tunAddr)
 		if _, err := exec.LookPath("nft"); err == nil && *firewall { // without it none leads here, and each would have rules of its own
 			cfg.Spare = relay.SparePorts()
 		}
@@ -655,13 +658,15 @@ func validateTransportFlags(mode, transport string) error {
 	return nil
 }
 
-// adapterAddrs is the adapter's addresses, each by itself.
-func adapterAddrs(tunAddr string) (own []netip.Prefix) {
+// tunnelAddrs is the adapter's addresses with their networks, and adapterAddrs each by itself.
+func tunnelAddrs(tunAddr string) []netip.Prefix {
 	v4, v6, _ := netcfg.TunAddrs(tunAddr) // checked when the adapter was set up
-	for _, p := range []netip.Prefix{v4, v6} {
-		if p.IsValid() {
-			own = append(own, netip.PrefixFrom(p.Addr(), p.Addr().BitLen()))
-		}
+	return slices.DeleteFunc([]netip.Prefix{v4, v6}, func(p netip.Prefix) bool { return !p.IsValid() })
+}
+
+func adapterAddrs(tunAddr string) (own []netip.Prefix) {
+	for _, p := range tunnelAddrs(tunAddr) {
+		own = append(own, netip.PrefixFrom(p.Addr(), p.Addr().BitLen()))
 	}
 	return own
 }

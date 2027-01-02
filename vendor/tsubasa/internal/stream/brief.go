@@ -153,8 +153,12 @@ func (c *Conn) briefClose(now time.Time) {
 // briefTimer closes the open brief stripe when that is due, and gives up on
 // those past use.
 func (c *Conn) briefTimer(now time.Time) {
-	if c.openBrief != nil && !now.Before(c.briefDue) {
-		c.openClose(c.openBrief, now)
+	if s := c.openBrief; s != nil && !now.Before(c.briefDue) {
+		if s.beside && !s.brief && now.Before(s.began.Add(c.besideFor())) && c.lane.nextSend.After(now) && c.awaited() {
+			c.briefDue = c.lane.nextSend.Add(stripeQuiet)
+		} else {
+			c.openClose(s, now)
+		}
 	}
 	for len(c.briefs) > 0 && c.briefs[0] != c.openBrief && (c.briefs[0].done || now.Sub(c.briefs[0].began) > datagramLife) {
 		c.giveUp(c.briefs[0])
@@ -162,6 +166,26 @@ func (c *Conn) briefTimer(now time.Time) {
 		c.briefs = c.briefs[1:]
 		c.briefStale = true
 	}
+}
+
+// besideFor is how long a stripe of what somebody waits for is open at the most: an eighth of a round trip, for with more to go what is
+// lost does not wait for the last, or on a narrow path as long as besideLeast packets take. Of a few each has several repairs: on 5 Mbit/s,
+// where the next one goes later than a silence is long, each packet of a page had a stripe to itself, and a page of 30 kB took of the
+// line what 200 kB take.
+func (c *Conn) besideFor() time.Duration {
+	takes := min(besideLeast*float64(c.cfg.MaxPacket())/c.pv.Pacing, 1) // seconds; of a pace that is not known yet, one
+	return max(c.pv.SRTT/8, time.Duration(takes*float64(time.Second)))
+}
+
+const besideLeast = 16
+
+// awaited says whether what goes next is what somebody waits for.
+func (c *Conn) awaited() bool {
+	if len(c.ready) == 0 {
+		return false
+	}
+	s := c.ready[len(c.ready)-1]
+	return s.goesAhead() && c.waited(s)
 }
 
 // giveUp has nothing more sent for a stripe of datagrams alone.

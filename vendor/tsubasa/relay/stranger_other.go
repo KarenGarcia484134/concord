@@ -5,3 +5,5 @@
 package relay
 
 var strangerSays []byte
+
+func marks(uint32) []byte { return nil }

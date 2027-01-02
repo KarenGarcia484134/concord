@@ -134,7 +134,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | tun-rs | A wintun adapter's requested GUID follows the name of each create attempt | None | PR to tun-rs |
 | tsubasa | Retry and retire provisional handshakes | None | Propose with the regression tests |
 | tsubasa | Carry load through sending pauses | None | Propose with the regression tests |
-| tsubasa | Build with the pinned Go toolchain | v314.03 declares Go 1.27.5 | Keep the local module directive until Concord moves to a compatible Go release |
+| tsubasa | Build with the pinned Go toolchain | v314.72+ declares Go 1.27.5 | Keep the local module directive until Concord moves to a compatible Go release |
 | tsubasa | Negotiate fragmented and wildcard UDP | None | Propose with the regression tests |
 | tsubasa | Keep the repair floor on thin lossless samples | None | Propose with the regression tests |
 
@@ -1249,10 +1249,10 @@ wired into `crates/tsnet/go/go.mod` via `replace` and audited by `xtask`'s `vend
   `cloudHostFallback`. UDP sockets to resolvers are opened with `Server.ListenPacketFunc` when it is set, as
   magicsock's are: that is where `crates/tsnet/go` protects a socket and binds it to the device's network.
 
-## tsubasa v314.03
+## tsubasa v314.72+
 
-Go module `github.com/AFK-in-RL/tsubasa@v1.314.3` (vendored from upstream `v314.03` at
-commit `9d262116bb47a0c2b657286ba4baf90e4cadc79c`), wired into `crates/tsnet/go/go.mod` via
+Go module `github.com/AFK-in-RL/tsubasa@v1.314.72` (vendored from upstream `v314.72` plus post-release PR fixes at
+commit `c3939fd2e70804b698a006562e235c2a3a5c30ea`), wired into `crates/tsnet/go/go.mod` via
 `replace` and audited against `vendor/UPSTREAM.sha256`. The module includes its upstream tests.
 
 - `relay/relay.go`, `relay/look.go`, `relay/pq.go`, `relay/handshake_retry_test.go`, `relay/chain_restart_test.go`:

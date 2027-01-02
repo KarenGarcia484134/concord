@@ -116,6 +116,9 @@ type PathJoin struct {
 	// Back: the flow is in place of one that is over, and what the path has to say goes
 	// behind the hello. The answer says whether the session is there (HybridInitiator.Gone).
 	Back bool
+	// Other: it is another way for the path to go, and nothing that was measured of the one
+	// before is this one's.
+	Other bool
 }
 
 // ForPath makes the handshake one for a further path of a session.
@@ -147,7 +150,7 @@ func pathOf(fields []byte) *PathJoin {
 	if len(v) != 5 && !back {
 		return nil
 	}
-	return &PathJoin{SID: binary.BigEndian.Uint32(v), Path: v[4], Back: back}
+	return &PathJoin{SID: binary.BigEndian.Uint32(v), Path: v[4], Back: back, Other: field(fields, fieldOther) != nil}
 }
 
 // NewHybridInitiator makes the ephemeral keys of one handshake.
@@ -189,14 +192,19 @@ func (i *HybridInitiator) Init(sealedLen int) (*HybridInit, error) {
 	if i.path != nil {
 		// After the two fields every init has: four bytes and ten.
 		const at = 8 + 4 + 10
-		if len(pt) < at+8 {
+		if len(pt) < at+10 {
 			return nil, errors.New("crypto: hybrid init too short for its path field")
 		}
 		pt[at], pt[at+1] = fieldPath, 5
 		binary.BigEndian.PutUint32(pt[at+2:], i.path.SID)
 		pt[at+6] = i.path.Path
+		end := at + 7
 		if i.path.Back {
-			pt[at+1], pt[at+7] = 6, 1
+			pt[at+1], pt[end] = 6, 1
+			end++
+		}
+		if i.path.Other {
+			pt[end] = fieldOther
 		}
 	}
 	return &HybridInit{

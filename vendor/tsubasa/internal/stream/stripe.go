@@ -464,9 +464,8 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must, brie
 		return
 	}
 	if s.beside {
-		// It closes when the sender has no more of it, and is open for an eighth of a
-		// round trip at most: with more to go, what is lost does not wait for the last.
-		due := s.began.Add(c.pv.SRTT / 8)
+		// It closes when the sender has no more of it, or has been open for as long as it may.
+		due := s.began.Add(c.besideFor())
 		if quiet := p.at.Add(stripeQuiet); quiet.Before(due) {
 			due = quiet
 		}

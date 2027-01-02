@@ -23,8 +23,8 @@ import (
 // under the address, its /24 (an IPv6 /48) and its /16 (/32), and a new
 // connection takes the narrowest that holds. A wider match says less about
 // this path: what it remembers is scaled down, by half for each step wider,
-// before Careful Resume halves it again for its jump and checks it against
-// the first round trips. And as such a predictor drops what mispredicted, a
+// and no bound, before Careful Resume takes three quarters of it for its jump
+// and checks it against the first round trips. And as such a predictor drops what mispredicted, a
 // memory that led a connection to retreat is forgotten at the width it was
 // found at.
 
@@ -80,6 +80,7 @@ func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (r *cc.
 		}
 		r := m.r
 		r.Bandwidth /= float64(int(1) << i)
+		r.More = r.More || i > 0
 		return &r, i
 	}
 	return nil, -1
@@ -119,7 +120,7 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, no
 
 // measuredOf is what a stream connection knows of its path, for one that comes after it.
 func measuredOf(st rstream.Stats) (cc.Resume, bool) {
-	return cc.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, st.Filled && st.Bandwidth > 0 && st.MinRTT > 0
+	return cc.Resume{Bandwidth: st.Bandwidth, All: st.All, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, st.Filled && st.Bandwidth > 0 && st.MinRTT > 0
 }
 
 // forgetPath drops the memory found at level for a client of key at a: it

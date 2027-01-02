@@ -1,53 +1,35 @@
-# /etc/tsubasa/peers.toml   (chmod 600, owned by root)
-# For tsubasa-tun -mode server -peers /etc/tsubasa/peers.toml
+# /etc/tsubasa/peers.toml: a password for each person or device (chmod 600)
 #
-# One section per client: a password of its own, and the inner (tunnel) addresses
-# it may send from. The server takes packets from a client only from its own
-# addresses, and from nobody else from them, so one client cannot take over the
-# replies of another. Clients need nothing new: each puts its own password where
-# the shared one used to go, and its own address in tun-addr.
+#   tsubasa-tun -config /etc/tsubasa/exit.toml -peers /etc/tsubasa/peers.toml
 #
-# With this file the shared password (TSUBASA_PASSWORD / -password) may be left
-# out; then only the clients listed here are served. If it is given too, it keeps
-# working for any inner address not listed here.
-#
-# At most 64 clients. With -control, the server reads this file again when
-# told, and with SIGHUP: write it anew (to a temporary file, then rename it
-# over this one) and say so. See docs/how-it-works.md, "Changing clients while
-# the server runs".
+# The same with -link ADDRESS prints a link for each. After a change: systemctl reload tsubasa-tun.
+# Nobody else is cut off by it. Up to 64 of them.
 
 [laptop]
-password = "change-me-to-a-long-random-secret-1"
-ips = ["10.9.0.2"]          # where the tunnel carries IPv6 too, the client's IPv6 address as well: ["10.9.0.2", "fd09::2"]
+password = "one long random secret"
+ips = ["10.9.0.2"]                     # the addresses it may use in the tunnel
 
 [phone]
-password = "change-me-to-a-long-random-secret-2"
+password = "another long random secret"
 ips = ["10.9.0.3"]
 
-# A client that routes a subnet behind it holds the subnet too:
+# One that leads to a network behind it has that network too:
 # [office]
-# password = "change-me-to-a-long-random-secret-3"
+# password = "a third long random secret"
 # ips = ["10.9.0.4", "192.168.1.0/24"]
 
-# A client that only opens connections through the server, as yamabiko's
-# proxy does, and sends nothing as packets of the tunnel, has no inner
-# address; it is written out, and it needs -streams on the server:
+# yamabiko as a proxy has no address in the tunnel:
 # [browser]
-# password = "change-me-to-a-long-random-secret-4"
+# password = "a fourth long random secret"
 # ips = "none"
 
-# A client of another machine of the network (-mesh), who comes to that by this
-# one. It has a password and addresses of its own there, and what it sends is
-# handed on as it came: nothing here can read it. The link is printed there, with
-# -link and the address of this server, and -via-password and this password:
+# Somebody who uses another of your servers and only passes through this one (docs/machines.md):
 # [friend]
-# password = "change-me-to-a-long-random-secret-5"
+# password = "a fifth long random secret"
 # to = "rome"
 
-# A client taken off the server, without forgetting it: its handshakes get no
-# answer, and the server's log says who tried and why it was refused. Deleting
-# the section instead leaves its attempts looking like any wrong password.
+# Shut out, with the reason for the log. Taking the section away does the same without one.
 # [old-tablet]
-# password = "the-password-it-still-has"
+# password = "the password it still has"
 # ips = ["10.9.0.9"]
 # refuse = "lost in March"

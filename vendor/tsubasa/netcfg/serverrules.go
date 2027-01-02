@@ -4,6 +4,7 @@ package netcfg
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -11,6 +12,10 @@ import (
 // StrangerMark is the mark (SO_MARK) on what a server sends to somebody who is no client of
 // its own: under a look a stranger is carried to a site, and has its answers.
 const StrangerMark = 0x233300
+
+// KnockMark, with a port in its lower half, is the mark on what a server sends to begin a flow by
+// a port that it lends: its socket has another port, and its rules have that leave by the one lent.
+const KnockMark = 0x23340000
 
 // How much of what strangers send to a server's ports is let in, a second. Turned away by the
 // server itself each packet costs some 7 µs of a core: 150,000 a second, 170 Mbit/s of small
@@ -45,8 +50,14 @@ const madeUp = `meta l4proto icmp icmp type { destination-unreachable, redirect,
 // command and touches nothing else. The zero value is a host's without them.
 type ServerRules struct {
 	table string
-	free  bool   // the ports that no program has lead to the server's
-	undo  func() // takes them out, and has the host's firewall let the server's ports in no longer
+	free  bool     // the ports that no program has lead to the server's
+	undo  func()   // takes them out, and has the host's firewall let the server's ports in no longer
+	lent  []uint16 // those of them that a flow can begin by from here (ByLent)
+}
+
+// ByLent is the mark that has what the server sends leave by port, and whether its rules do that.
+func (r *ServerRules) ByLent(port uint16) (mark uint32, ok bool) {
+	return KnockMark | uint32(port), slices.Contains(r.lent, port)
 }
 
 // serverRules is the table named name of the server that listens on ports by UDP, by TCP or by
@@ -59,10 +70,13 @@ type ServerRules struct {
 // port, so that one is all it has to let in. A stranger hears nothing at them, whatever the
 // server would have a site answer: no site is at every port.
 //
+// With lent, some of those ports, the server can speak first by one of them (KnockMark): what it sends so marked
+// leaves by that port, and what comes back there is an answer to it, for the socket that sent it.
+//
 // Whose packet it is the kernel's record of connections says: a flow that the server has
 // answered is no new one, and the server answers nobody but its clients, but for strangers
 // under a look (StrangerMark).
-func serverRules(name string, udp, tcp []uint16, free bool) string {
+func serverRules(name string, udp, tcp []uint16, free bool, lent []uint16) string {
 	ports, dport := udp, "udp dport"
 	if len(udp) == 0 {
 		ports, dport = tcp, "tcp dport"
@@ -101,6 +115,17 @@ table inet TABLE {
 		update @came4 { ip saddr . udp sport }
 		update @came6 { ip6 saddr . udp sport }
 		meta l4proto udp redirect to :FIRST
+	}
+`
+	}
+	if free && len(lent) > 0 {
+		by := make([]string, len(lent))
+		for i, p := range lent {
+			by[i] = fmt.Sprintf("%#x : %d", KnockMark|uint32(p), p)
+		}
+		rules += `	chain begins {
+		type nat hook postrouting priority 98; policy accept;
+		meta l4proto udp snat to : meta mark map { ` + strings.Join(by, ", ") + ` }
 	}
 `
 	}

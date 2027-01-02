@@ -92,10 +92,17 @@ type Rate struct {
 	// ended delivered, and how many rounds running lost more than they
 	// delivered.
 	roundFate  phaseFate
+	pastFate   phaseFate // and in the one before
 	roundAt    time.Time // when the round under way began
 	lastRound  float64   // bytes per second the round that ended last delivered
 	prevRound  float64   // and the one before it
 	lossRounds int
+	// The estimate when there was last next to nothing to send, and the share that arrived then; and the rounds since (rests).
+	known, knownIn float64
+	ran            int
+	// What came in the last rounds without a pause, about a cycle of them, in bytes, and how long they took; and that by the second, of
+	// a path that had been known for more (asKnown), until two rounds running bring more. 0: it does not.
+	came, took, gives float64
 
 	// Startup's top: what became of what its last two rounds sent, the
 	// highest it sent at; and, when it ended with nothing of the path's own
@@ -105,7 +112,8 @@ type Rate struct {
 	topOpen           bool
 	drained           bool // drain has emptied what startup put in the queue: what it sends now goes below the rate
 
-	cr careful // a remembered rate being tried (resume.go)
+	cr   careful       // a remembered rate being tried (resume.go)
+	seed time.Duration // the handshake's round trip, until there is another
 
 	still time.Time // until when it stays as it is (Estimator.Still)
 
@@ -258,6 +266,16 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 	if rs.priorDelivered >= b.nextRoundAt {
 		b.round++
 		b.nextRoundAt = delivered
+		if f, d := b.roundFate, now.Sub(b.roundAt).Seconds(); d < 2*b.lastRTT.Seconds() {
+			const keep = 1 - 1/float64(cycleRounds)
+			b.came, b.took = b.came*keep+f.delivered, b.took*keep+d
+			if !b.asKnown(f, d) {
+				// What came is what the path gives, however little its sender had to send. (Most of what goes to be lost is repairs,
+				// for which nothing waits: behind a limiter the rate of a burst stood for 13 seconds.)
+				b.fed, b.gives = true, b.came/b.took
+				b.bw.update(b.bwRound, f.delivered/d, f.delivered/(f.delivered+f.lost))
+			}
+		}
 		if b.fed {
 			b.bwRound, b.fed = b.bwRound+1, false
 			if b.qSeen && b.qRound > b.keep() {
@@ -274,6 +292,9 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 		if d := now.Sub(b.roundAt); !b.roundAt.IsZero() && d > 0 {
 			b.lastRound = b.roundFate.delivered / d.Seconds()
 		}
+		if min(b.lastRound, b.prevRound) > fullGrowth*b.gives {
+			b.gives = 0
+		}
 		b.checkFullPipe(rs)
 		if b.qSeen {
 			b.giveWay(now)
@@ -283,6 +304,7 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 		b.checkStartupQueue(rs.appLimited)
 		b.roundMinRTT = 0
 		f := b.roundFate
+		b.pastFate = f
 		if b.mode == bbrStartup {
 			b.topFate = phaseFate{b.lastFate.delivered + f.delivered, b.lastFate.lost + f.lost}
 			b.lastFate = f
@@ -298,6 +320,9 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 			b.sentFrom, b.sentFor = b.roundAt, now.Sub(b.roundAt)
 		}
 		b.seen, b.mixed = [3]bool{}, false
+		if b.ran++; rs.appLimited && (f.delivered+f.lost)*b.bw.in < b.bw.get()*now.Sub(b.roundAt).Seconds()/2 {
+			b.rests()
+		}
 		b.roundFate, b.roundAt = phaseFate{}, now
 		b.overrun()
 	}
@@ -306,7 +331,8 @@ func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight in
 		if b.knee > 0 && rate > b.knee {
 			rate = b.knee // more than the path passes for long: a limiter's saved-up burst
 		}
-		b.bw.update(b.bwRound, rate)
+		in, out := b.roundFate.delivered+b.pastFate.delivered, b.roundFate.lost+b.pastFate.lost
+		b.bw.update(b.bwRound, rate, in/max(in+out, 1))
 		b.fed = b.fed || !rs.appLimited
 		b.pathSampled = b.pathSampled || !rs.appLimited
 	}
@@ -749,7 +775,7 @@ func (b *Rate) judgeCycle(c cycleFate) {
 		}
 		b.knee *= 1 + b.kneeStep
 		b.kneeStep = min(2*b.kneeStep, gain-1)
-		b.bw.reset(b.bwRound, b.knee)
+		b.bw.reset(b.bwRound, b.knee, 1-b.lossDown)
 		b.raised, b.kneeClean = true, 0
 		b.judgeAnew()
 	case none:
@@ -764,7 +790,7 @@ func (b *Rate) judgeCycle(c cycleFate) {
 // what is measured above it is the limiter's saved-up burst (onAck).
 func (b *Rate) setKnee(v float64) {
 	b.knee = v
-	b.bw.reset(b.bwRound, v)
+	b.bw.reset(b.bwRound, v, 1-b.lossDown)
 	b.kneeStep, b.kneeClean, b.fruitless = 1.0/32, 0, 0
 	b.judgeAnew()
 }
@@ -803,7 +829,7 @@ func (b *Rate) overrun() {
 		return // the rounds did not deliver alike: a stretch of loss, or the burst still ending
 	}
 	if hi < b.bw.get() {
-		b.bw.reset(b.bwRound, hi)
+		b.bw.reset(b.bwRound, hi, 1-b.lossDown)
 	}
 	b.filled = true
 }
@@ -873,11 +899,29 @@ func (b *Rate) againOnLine(d phaseFate) {
 // estimate it was sent at, and the estimate, the best of the last rounds,
 // follows it down round by round.) A path that delivers nothing has nothing
 // to be made up to.
+//
+// But where far less arrives than did when the estimate was measured (asKnown), that is of what a limiter had saved up, and the more
+// goes the more is lost: no more is made up for than that. (By 5 Mbit/s, measured at 50, 238 times as much was sent, 1260 Mbit/s.)
 func (b *Rate) lossFactor() float64 {
 	if b.fateRuns < 1 || b.congested || b.lossDown >= 1 {
 		return 1
 	}
-	return 1 / (1 - b.lossDown)
+	return min(1/(1-b.lossDown), 1/(alikeShare*b.bw.in))
+}
+
+// asKnown says whether a round's packets, of which f is what became in d seconds, brought about what they ought to: the estimate, or
+// of less the share that arrived when that was measured. Of a few packets nothing is said.
+func (b *Rate) asKnown(f phaseFate, d float64) bool {
+	all := f.delivered + f.lost
+	return all < float64(lossRoundPackets*b.mss) || f.delivered >= alikeShare*min(all*b.bw.in, b.bw.get()*d)
+}
+
+// lasts is what the path gives for long: the estimate, but behind a limiter what comes once its savings are spent.
+func (b *Rate) lasts() float64 {
+	if b.gives > 0 {
+		return min(b.gives, b.bw.get())
+	}
+	return b.bw.get()
 }
 
 func (b *Rate) checkFullPipe(rs rateSample) {
@@ -991,6 +1035,17 @@ func (b *Rate) giveWay(now time.Time) {
 		b.bw.scale(1 / (1 + 3*g.Seconds()/b.sentFor.Seconds()))
 		b.cutAt = now
 	}
+}
+
+// rests is for the end of a round that had less than half to send of what the path takes. What others on the line took from the estimate
+// meanwhile is given back, where it was soon over and nothing was dropped for it: to have that again a sender has to look for more, and
+// needs some cycles for it. (Beside a download by another server each page was sent more slowly than the one before, until it went at a
+// quarter of the line: by 20 Mbit/s one in ten of 100 kB took 187 ms, and takes 133.)
+func (b *Rate) rests() {
+	if b.known > b.bw.get() && b.ran <= 2*cycleRounds && b.mode == bbrProbeBW && b.gives == 0 && !b.congested {
+		b.bw.reset(b.bwRound, b.known, b.knownIn)
+	}
+	b.ran, b.known, b.knownIn = 0, b.bw.get(), b.bw.in
 }
 
 func (b *Rate) bdp() int { return b.bdpGain(1) }
@@ -1139,23 +1194,24 @@ func (b *Rate) pacingRate(srtt time.Duration) float64 {
 type maxFilter struct {
 	slots [bwRounds]struct {
 		round uint64
-		v     float64
+		v, in float64
 		set   bool
 	}
 	max float64
+	in  float64 // the share that arrived of what was sent when it was measured; 0: nobody said
 }
 
-func (f *maxFilter) update(round uint64, v float64) {
+func (f *maxFilter) update(round uint64, v, in float64) {
 	s := &f.slots[round%bwRounds]
 	if !s.set || s.round != round {
-		s.round, s.v, s.set = round, v, true
+		s.round, s.v, s.in, s.set = round, v, in, true
 	} else if v > s.v {
-		s.v = v
+		s.v, s.in = v, in
 	}
-	f.max = 0
+	f.max, f.in = 0, 0
 	for _, s := range f.slots {
 		if s.set && round-s.round < bwRounds && s.v > f.max {
-			f.max = s.v
+			f.max, f.in = s.v, s.in
 		}
 	}
 }
@@ -1171,7 +1227,7 @@ func (f *maxFilter) scale(by float64) {
 }
 
 // reset forgets what was measured and starts again from v.
-func (f *maxFilter) reset(round uint64, v float64) {
+func (f *maxFilter) reset(round uint64, v, in float64) {
 	*f = maxFilter{}
-	f.update(round, v)
+	f.update(round, v, in)
 }
